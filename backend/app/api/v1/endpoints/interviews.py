@@ -1,10 +1,12 @@
 """Interview lifecycle, turn execution, and session planning endpoints."""
 
 
+import asyncio
 import json
 import logging
 import re
 import uuid
+from datetime import datetime, timezone
 
 import redis.asyncio as aioredis
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -30,8 +32,8 @@ from app.schemas.adaptive import (
     CandidateTurnRequest,
     EngineAction,
     InterviewDetailResponse,
-    InterviewState,
     InterviewerTurnResponse,
+    InterviewState,
     InterviewTurnRead,
 )
 from app.schemas.evaluation import (
@@ -219,18 +221,26 @@ async def create_interview(
     blueprint = await generate_interview_blueprint(interview, db)
     await db.commit()
 
-    # 5. Initialize Turn 0 directly and prewarm audio for instant zero-latency playback on room entry
-    try:
-        from app.services.speech_service import TTSService
-        from app.services.turn_service import TurnService
+    # 5. Prewarm Turn 0 greeting audio in background (without transitioning state out of CREATED)
+    settings = get_settings()
+    if settings.environment != "testing":
+        try:
+            from app.services.speech_service import TTSService
+            from app.services.turn_generator import TurnGenerator
 
-        turn_0 = await TurnService.start_interview(db, interview.id)
-        if turn_0 and turn_0.transcript:
+            greeting_text = TurnGenerator.generate_warmup_greeting(
+                candidate_name=current_user.full_name,
+                target_seniority=payload.target_seniority,
+                primary_discipline=profile.primary_discipline or "BACKEND",
+                top_skills=profile.verified_skills or [],
+                company_name=payload.target_company,
+                interviewer_name="Alex",
+            )
             for v_name in ("Alex", "Puck", "Maya", "Aoede"):
-                asyncio.create_task(TTSService.prewarm(turn_0.transcript, v_name))
-            logger.info("Prewarming Turn 0 audio for interview %s (%d chars)", interview.id, len(turn_0.transcript))
-    except Exception as prewarm_err:
-        logger.warning("Could not initialize Turn 0 / prewarm TTS audio: %s", prewarm_err)
+                asyncio.create_task(TTSService.prewarm(greeting_text, v_name))
+            logger.info("Prewarming Turn 0 audio for interview %s (%d chars)", interview.id, len(greeting_text))
+        except Exception as prewarm_err:
+            logger.warning("Could not prewarm Turn 0 TTS audio: %s", prewarm_err)
 
     # Eagerly load topics with selectinload to avoid lazy-loading MissingGreenlet
     stmt_bp = (
@@ -692,6 +702,12 @@ async def trigger_interview_evaluation(
             detail=f"Interview '{interview_id}' not found.",
         )
     await assert_interview_owner(interview, current_user, db)
+
+    if interview.state not in (InterviewState.COMPLETED.value, InterviewState.ABORTED.value):
+        interview.state = InterviewState.COMPLETED.value
+        if not interview.finished_at:
+            interview.finished_at = datetime.now(timezone.utc)
+        await db.commit()
 
     report = await AssessmentEvaluator.evaluate_interview(
         db=db,

@@ -372,7 +372,7 @@ class TurnGenerator:
                     contents=prompt,
                 )
                 if response and response.text and response.text.strip():
-                    return response.text.strip()
+                    return str(response.text.strip())
             except Exception as exc:
                 logger.warning(
                     "Gemini warmup transition generation failed (%s); using fallback",
@@ -790,7 +790,7 @@ class TurnGenerator:
                     contents=prompt,
                 )
                 if response and response.text and response.text.strip():
-                    return response.text.strip()
+                    return str(response.text.strip())
             except Exception as exc:
                 logger.warning("Gemini reverse QA generation failed (%s); using fallback", exc)
 

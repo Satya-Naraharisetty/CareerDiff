@@ -154,9 +154,12 @@ export const InterviewSetup: React.FC<InterviewSetupProps> = ({ onStartInterview
   const [isLoadingRoles, setIsLoadingRoles] = useState(true);
   const [isCreating, setIsCreating] = useState(false);
   const [createdBlueprint, setCreatedBlueprint] = useState<InterviewBlueprintRead | null>(null);
-  const [matchAnalysis, setMatchAnalysis] = useState<ResumeJdMatchResponse | null>(null);
+  const [rawMatchAnalysis, setMatchAnalysis] = useState<ResumeJdMatchResponse | null>(null);
   const [isMatching, setIsMatching] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const matchAnalysis =
+    !resumeAnalysis || (!jdAnalysis && !selectedRole) ? null : rawMatchAnalysis;
 
   const detectedLanguages = React.useMemo(() => {
     const all = [
@@ -175,7 +178,6 @@ export const InterviewSetup: React.FC<InterviewSetupProps> = ({ onStartInterview
   // inputs change — not on every keystroke — and stale responses are discarded.
   useEffect(() => {
     if (!resumeAnalysis || (!jdAnalysis && !selectedRole)) {
-      setMatchAnalysis(null);
       return;
     }
     const resumeBody =
@@ -185,7 +187,6 @@ export const InterviewSetup: React.FC<InterviewSetupProps> = ({ onStartInterview
       ? analyzedJdText
       : `${selectedRole?.name || ''}\n${selectedRole?.description || ''}\n${(selectedRole?.competencies || []).map((c) => c.name).join(', ')}`;
     if (resumeBody.trim().length < 10 || jdBody.trim().length < 10) {
-      setMatchAnalysis(null);
       return;
     }
 

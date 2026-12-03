@@ -125,3 +125,42 @@ async def test_get_nonexistent_resume(async_client: AsyncClient) -> None:
     response = await async_client.get(f"/api/v1/resumes/{random_id}", headers=headers)
     assert response.status_code == 404
     assert response.json()["detail"] == "Resume not found"
+
+
+@pytest.mark.asyncio
+async def test_resume_upload_docx_extracts_paragraphs(async_client: AsyncClient) -> None:
+    """Verify .docx upload extracts XML text rather than decoding ZIP binary bytes."""
+    import io
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr(
+            "word/document.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            "<w:body><w:p><w:r><w:t>Architected distributed Kafka pipeline in Python and PostgreSQL.</w:t></w:r></w:p></w:body>"
+            "</w:document>",
+        )
+
+    token = await get_authenticated_user_token(async_client)
+    headers = {"Authorization": f"Bearer {token}"}
+    res = await async_client.post(
+        "/api/v1/resumes",
+        files={
+            "file": (
+                "resume.docx",
+                buf.getvalue(),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
+        headers=headers,
+    )
+    assert res.status_code == 202
+    resume_id = res.json()["resume_id"]
+
+    fetched = await async_client.get(f"/api/v1/resumes/{resume_id}", headers=headers)
+    assert fetched.status_code == 200
+    raw_text = fetched.json()["raw_extracted_text"]
+    assert "Architected distributed Kafka pipeline" in raw_text
+    assert "PK\x03\x04" not in raw_text

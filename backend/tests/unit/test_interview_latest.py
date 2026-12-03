@@ -2,10 +2,18 @@
 
 import uuid
 from datetime import datetime, timezone
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
-from app.api.v1.endpoints.interviews import _build_interview_detail
+import pytest
+from fastapi import HTTPException
+
+from app.api.v1.endpoints.interviews import (
+    _build_interview_detail,
+    _fetch_assessment_report,
+    get_latest_assessment_report,
+)
 from app.models.interview import BlueprintTopic, Interview, InterviewBlueprint, InterviewTurn
+from app.models.user import CandidateProfile, User
 from app.schemas.adaptive import EngineAction
 from app.schemas.interview import InterviewHistoryItemRead, InterviewHistoryResponse
 
@@ -121,13 +129,6 @@ def test_interview_history_response_aggregation() -> None:
     assert history.latest_score == 3.4
     assert history.items[0].target_seniority == "SENIOR"
     assert history.items[1].target_seniority == "MID"
-
-
-import pytest
-from unittest.mock import AsyncMock
-from fastapi import HTTPException
-from app.api.v1.endpoints.interviews import _fetch_assessment_report, get_latest_assessment_report
-from app.models.user import User, CandidateProfile
 
 
 @pytest.mark.asyncio

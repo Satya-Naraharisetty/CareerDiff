@@ -1,7 +1,19 @@
 """Integration tests for Resume Rewriter, Template Listing, and LaTeX Rendering endpoints."""
 
+import uuid
+
 import pytest
 from httpx import AsyncClient
+
+
+async def _auth_headers(async_client: AsyncClient) -> dict[str, str]:
+    email = f"rewrite_{uuid.uuid4().hex[:8]}@example.com"
+    res = await async_client.post(
+        "/api/v1/auth/register",
+        json={"email": email, "password": "SecurePassword123!", "full_name": "Rewrite User"},
+    )
+    assert res.status_code == 201
+    return {"Authorization": f"Bearer {res.json()['access_token']}"}
 
 
 @pytest.mark.asyncio
@@ -39,7 +51,8 @@ Requirements:
         "candidate_seniority": "SENIOR",
         "template_style": "modern_tech",
     }
-    response = await async_client.post("/api/v1/resumes/rewrite", json=payload)
+    headers = await _auth_headers(async_client)
+    response = await async_client.post("/api/v1/resumes/rewrite", json=payload, headers=headers)
     assert response.status_code == 200
     data = response.json()
 
@@ -98,7 +111,8 @@ async def test_render_latex_endpoint(async_client: AsyncClient) -> None:
         "profile": profile_payload,
         "template_style": "executive_serif",
     }
-    response = await async_client.post("/api/v1/resumes/render-latex", json=render_req)
+    headers = await _auth_headers(async_client)
+    response = await async_client.post("/api/v1/resumes/render-latex", json=render_req, headers=headers)
     assert response.status_code == 200
     res_data = response.json()
     assert "latex_source" in res_data
@@ -115,5 +129,6 @@ async def test_rewrite_resume_validation_error(async_client: AsyncClient) -> Non
         "resume_text": "Too short",
         "jd_text": "Short",
     }
-    response = await async_client.post("/api/v1/resumes/rewrite", json=payload)
+    headers = await _auth_headers(async_client)
+    response = await async_client.post("/api/v1/resumes/rewrite", json=payload, headers=headers)
     assert response.status_code == 422

@@ -648,6 +648,9 @@ export const InterviewRoom: React.FC<InterviewRoomProps> = ({ onConclude }) => {
   const handleToggleCamera = useCallback(() => {
     setShowCamera((prev) => {
       const next = !prev;
+      if (!next) {
+        setIsRoomCameraActive(false);
+      }
       try {
         if (typeof localStorage !== 'undefined') {
           localStorage.setItem('careerdiff_camera_enabled', next ? 'true' : 'false');
@@ -659,6 +662,10 @@ export const InterviewRoom: React.FC<InterviewRoomProps> = ({ onConclude }) => {
 
   const [typingTurnIndex, setTypingTurnIndex] = useState<number | null>(null);
   const [typedText, setTypedText] = useState<string>('');
+  const [spokenTurns, setSpokenTurns] = useState<Set<number>>(() => new Set());
+  const markTurnSpoken = useCallback((idx: number) => {
+    setSpokenTurns((prev) => (prev.has(idx) ? prev : new Set(prev).add(idx)));
+  }, []);
 
   const lastSpokenTurnRef = useRef<number | null>(null);
   const lastAutoArchetypeTurnRef = useRef<number | null>(null);
@@ -666,22 +673,24 @@ export const InterviewRoom: React.FC<InterviewRoomProps> = ({ onConclude }) => {
   const roomVideoRef = useRef<HTMLVideoElement | null>(null);
   const roomStreamRef = useRef<MediaStream | null>(null);
 
-  const spokenTurnsRef = useRef<Set<number>>(new Set());
   const prevSpeakingRef = useRef(isInterviewerSpeaking);
   const chatContainerRef = useRef<HTMLDivElement | null>(null);
   const chatScrollBottomRef = useRef<HTMLDivElement | null>(null);
 
   // Mark turn as fully spoken when interviewer finishes speaking
   useEffect(() => {
-    if (prevSpeakingRef.current && !isInterviewerSpeaking && turns.length > 0) {
+    const wasSpeaking = prevSpeakingRef.current;
+    prevSpeakingRef.current = isInterviewerSpeaking;
+    if (wasSpeaking && !isInterviewerSpeaking && turns.length > 0) {
       const latestTurn = turns[turns.length - 1];
       if (latestTurn.speaker === 'INTERVIEWER') {
-        spokenTurnsRef.current.add(latestTurn.turn_index);
-        setTypingTurnIndex(null);
+        queueMicrotask(() => {
+          markTurnSpoken(latestTurn.turn_index);
+          setTypingTurnIndex(null);
+        });
       }
     }
-    prevSpeakingRef.current = isInterviewerSpeaking;
-  }, [isInterviewerSpeaking, turns]);
+  }, [isInterviewerSpeaking, turns, markTurnSpoken]);
 
   // Smooth WhatsApp auto-scroll as new messages, words, or transcripts arrive
   useEffect(() => {
@@ -721,49 +730,50 @@ export const InterviewRoom: React.FC<InterviewRoomProps> = ({ onConclude }) => {
       const arch = latestTurn.question_archetype || '';
       const transcript = (latestTurn.transcript || '').toLowerCase();
 
-      // 1. Coding Question / Code Review Archetype
-      if (
-        arch === 'CODE_REVIEW' ||
-        transcript.includes('code') ||
-        transcript.includes('implement') ||
-        transcript.includes('function') ||
-        transcript.includes('algorithm')
-      ) {
-        setActiveWorkspace('CODE');
-        if (latestTurn.code_sample && latestTurn.code_sample.trim()) {
-          setScratchpadCode(latestTurn.code_sample.trim());
-        } else {
-          const scaffolded = getScaffoldedCodeForQuestion(transcript, preferredLanguage || 'Python');
-          setScratchpadCode(scaffolded);
+      queueMicrotask(() => {
+        // 1. Coding Question / Code Review Archetype
+        if (
+          arch === 'CODE_REVIEW' ||
+          transcript.includes('code') ||
+          transcript.includes('implement') ||
+          transcript.includes('function') ||
+          transcript.includes('algorithm')
+        ) {
+          setActiveWorkspace('CODE');
+          if (latestTurn.code_sample && latestTurn.code_sample.trim()) {
+            setScratchpadCode(latestTurn.code_sample.trim());
+          } else {
+            const scaffolded = getScaffoldedCodeForQuestion(transcript, preferredLanguage || 'Python');
+            setScratchpadCode(scaffolded);
+          }
         }
-      }
-      // 2. System Architecture / Design Framing / Dilemma Archetype
-      else if (
-        arch === 'SYSTEM_ARCHITECTURE' ||
-        arch === 'ANALYZING_DESIGN' ||
-        arch === 'SCENARIO_DECISION' ||
-        transcript.includes('architecture') ||
-        transcript.includes('diagram') ||
-        transcript.includes('microservice') ||
-        transcript.includes('system design')
-      ) {
-        setActiveWorkspace('DIAGRAM');
-        const scaffoldedDiagram = getScaffoldedDiagramForQuestion(transcript);
-        setDiagramCode(scaffoldedDiagram);
-      }
-      // 3. Incident Triage / Production Debugging Archetype
-      else if (
-        arch === 'DEBUGGING_INCIDENT' ||
-        transcript.includes('incident') ||
-        transcript.includes('outage') ||
-        transcript.includes('debug') ||
-        transcript.includes('crash') ||
-        transcript.includes('504')
-      ) {
-        setActiveWorkspace('TERMINAL');
-        const logs = getScaffoldedIncidentLogs();
-        setIncidentLogs(logs);
-        setIncidentScript(`# Incident Triage Diagnostic Runner (${preferredLanguage || 'Python'})
+        // 2. System Architecture / Design Framing / Dilemma Archetype
+        else if (
+          arch === 'SYSTEM_ARCHITECTURE' ||
+          arch === 'ANALYZING_DESIGN' ||
+          arch === 'SCENARIO_DECISION' ||
+          transcript.includes('architecture') ||
+          transcript.includes('diagram') ||
+          transcript.includes('microservice') ||
+          transcript.includes('system design')
+        ) {
+          setActiveWorkspace('DIAGRAM');
+          const scaffoldedDiagram = getScaffoldedDiagramForQuestion(transcript);
+          setDiagramCode(scaffoldedDiagram);
+        }
+        // 3. Incident Triage / Production Debugging Archetype
+        else if (
+          arch === 'DEBUGGING_INCIDENT' ||
+          transcript.includes('incident') ||
+          transcript.includes('outage') ||
+          transcript.includes('debug') ||
+          transcript.includes('crash') ||
+          transcript.includes('504')
+        ) {
+          setActiveWorkspace('TERMINAL');
+          const logs = getScaffoldedIncidentLogs();
+          setIncidentLogs(logs);
+          setIncidentScript(`# Incident Triage Diagnostic Runner (${preferredLanguage || 'Python'})
 # Analyze root cause of 504 timeouts & connection pool exhaustion
 affected_endpoints = ["/api/v1/checkout", "/api/v1/orders"]
 active_connections = 100
@@ -771,16 +781,17 @@ max_pool_limit = 100
 
 print(f"Database Pool Contention: {active_connections}/{max_pool_limit} (100% Saturated)")
 print("Triage Recommendation: Increase read-replica offloading & apply circuit breaker.")`);
-      }
-      // 4. Purely verbal/behavioral/warmup questions -> Clean Option A Video HUD
-      else if (
-        arch === 'WARMUP_MOTIVATION' ||
-        arch === 'SKILL_FUNDAMENTALS' ||
-        arch === 'COMPANY_SPECIFIC' ||
-        arch === 'REVERSE_QA'
-      ) {
-        setActiveWorkspace('NONE');
-      }
+        }
+        // 4. Purely verbal/behavioral/warmup questions -> Clean Option A Video HUD
+        else if (
+          arch === 'WARMUP_MOTIVATION' ||
+          arch === 'SKILL_FUNDAMENTALS' ||
+          arch === 'COMPANY_SPECIFIC' ||
+          arch === 'REVERSE_QA'
+        ) {
+          setActiveWorkspace('NONE');
+        }
+      });
     }
   }, [turns, preferredLanguage]);
 
@@ -978,7 +989,6 @@ print("Triage Recommendation: Increase read-replica offloading & apply circuit b
 
       acquireCamera();
     } else {
-      setIsRoomCameraActive(false);
       if (roomStreamRef.current) {
         roomStreamRef.current.getTracks().forEach((track) => track.stop());
         roomStreamRef.current = null;
@@ -1011,40 +1021,20 @@ print("Triage Recommendation: Increase read-replica offloading & apply circuit b
     }
   }, [isRoomCameraActive]);
 
-  // Synchronized real-time typewriter for interviewer question (in parallel with audio)
+  // Synchronized real-time typewriter for interviewer question in TEXT mode (VOICE mode derives progress directly)
   useEffect(() => {
-    if (turns.length === 0) return;
+    if (mode === 'VOICE' || turns.length === 0) return;
     const latestTurn = turns[turns.length - 1];
 
     if (latestTurn.speaker !== 'INTERVIEWER') return;
 
-    if (spokenTurnsRef.current.has(latestTurn.turn_index)) {
-      setTypingTurnIndex(null);
-      return;
-    }
-
-    if (mode === 'VOICE') {
-      if (!isInterviewerSpeaking) {
-        // Holding before audio onset: keep text hidden so it doesn't leak ahead of audio
-        setTypingTurnIndex(latestTurn.turn_index);
-        setTypedText('');
-        return;
-      }
-      setTypingTurnIndex(latestTurn.turn_index);
-      const progress = Math.max(0, Math.min(1.0, interviewerSpeechProgress));
-      if (progress <= 0.01) {
-        setTypedText('');
-      } else {
-        const visibleChars = Math.max(1, Math.ceil(latestTurn.transcript.length * progress));
-        setTypedText(latestTurn.transcript.slice(0, visibleChars));
-      }
+    if (spokenTurns.has(latestTurn.turn_index)) {
+      queueMicrotask(() => setTypingTurnIndex(null));
       return;
     }
 
     if (latestTurn.turn_index !== lastSpokenTurnRef.current) {
       lastSpokenTurnRef.current = latestTurn.turn_index;
-      setTypingTurnIndex(latestTurn.turn_index);
-      setTypedText('');
 
       if (activeSynthesizerCancelRef.current) {
         activeSynthesizerCancelRef.current();
@@ -1052,11 +1042,18 @@ print("Triage Recommendation: Increase read-replica offloading & apply circuit b
       }
 
       if (isVoiceMuted) {
-        setTypedText(latestTurn.transcript);
-        spokenTurnsRef.current.add(latestTurn.turn_index);
-        setTypingTurnIndex(null);
+        queueMicrotask(() => {
+          setTypedText(latestTurn.transcript);
+          markTurnSpoken(latestTurn.turn_index);
+          setTypingTurnIndex(null);
+        });
         return;
       }
+
+      queueMicrotask(() => {
+        setTypingTurnIndex(latestTurn.turn_index);
+        setTypedText('');
+      });
 
       useInterviewStore.setState({ isInterviewerSpeaking: true });
       activeSynthesizerCancelRef.current = BrowserSpeechSynthesizer.speak(
@@ -1064,13 +1061,13 @@ print("Triage Recommendation: Increase read-replica offloading & apply circuit b
         {
           onStart: () => {},
           onEnd: () => {
-            spokenTurnsRef.current.add(latestTurn.turn_index);
+            markTurnSpoken(latestTurn.turn_index);
             setTypingTurnIndex(null);
             activeSynthesizerCancelRef.current = null;
             useInterviewStore.setState({ isInterviewerSpeaking: false });
           },
           onError: () => {
-            spokenTurnsRef.current.add(latestTurn.turn_index);
+            markTurnSpoken(latestTurn.turn_index);
             setTypingTurnIndex(null);
             activeSynthesizerCancelRef.current = null;
             useInterviewStore.setState({ isInterviewerSpeaking: false });
@@ -1081,9 +1078,9 @@ print("Triage Recommendation: Increase read-replica offloading & apply circuit b
         }
       );
     }
-  }, [turns, mode, isVoiceMuted, isInterviewerSpeaking, interviewerSpeechProgress]);
+  }, [turns, mode, isVoiceMuted, spokenTurns, markTurnSpoken]);
 
-  const cleanupHardwareMedia = () => {
+  const cleanupHardwareMedia = useCallback(() => {
     try {
       if (roomStreamRef.current) {
         roomStreamRef.current.getTracks().forEach((track) => track.stop());
@@ -1100,7 +1097,7 @@ print("Triage Recommendation: Increase read-replica offloading & apply circuit b
     } catch (e) {
       console.warn('Hardware media cleanup error:', e);
     }
-  };
+  }, [mode, disconnectVoiceSession]);
 
   const handleDoneSpeaking = useCallback(async () => {
     if (!isRecording) return;
@@ -1148,7 +1145,7 @@ print("Triage Recommendation: Increase read-replica offloading & apply circuit b
     return () => window.removeEventListener('keydown', handleRoomKeyDown);
   }, [mode, isRecording, isInterviewerSpeaking, typingTurnIndex, handleDoneSpeaking, handleBargeIn, startVoiceRecording]);
 
-  const handleConclude = async () => {
+  const handleConclude = useCallback(async () => {
     setConfirmingConclude(false);
     setIsRoomCameraActive(false);
     cleanupHardwareMedia();
@@ -1157,7 +1154,7 @@ print("Triage Recommendation: Increase read-replica offloading & apply circuit b
     } finally {
       onConclude();
     }
-  };
+  }, [cleanupHardwareMedia, concludeSession, onConclude]);
 
   const requestConclude = () => {
     if (confirmingConclude) {
@@ -1173,7 +1170,7 @@ print("Triage Recommendation: Increase read-replica offloading & apply circuit b
       autoConcludedRef.current = true;
       void handleConclude();
     }
-  }, [remainingSeconds, hasStarted, sessionState]);
+  }, [remainingSeconds, hasStarted, sessionState, handleConclude]);
 
   const lastTurn = turns[turns.length - 1];
   const lastInterviewerTurn = [...turns].reverse().find((t) => t.speaker === 'INTERVIEWER');
@@ -1462,7 +1459,12 @@ print("Triage Recommendation: Increase read-replica offloading & apply circuit b
                 const isInterviewer = turn.speaker === 'INTERVIEWER';
                 const isLatestTurn = idx === turns.length - 1;
                 const isCurrentlyTyping = isLatestTurn && isInterviewer && typingTurnIndex === turn.turn_index;
-                const hasBeenSpoken = spokenTurnsRef.current.has(turn.turn_index);
+                const hasBeenSpoken = spokenTurns.has(turn.turn_index);
+                const voiceProgress = Math.max(0, Math.min(1.0, interviewerSpeechProgress));
+                const voiceTypedText =
+                  voiceProgress <= 0.01
+                    ? ''
+                    : turn.transcript.slice(0, Math.max(1, Math.ceil(turn.transcript.length * voiceProgress)));
 
                 if (isInterviewer) {
                   return (
@@ -1483,9 +1485,9 @@ print("Triage Recommendation: Increase read-replica offloading & apply circuit b
                               {typedText}
                               <span className="inline-block w-1.5 h-3.5 ml-1 bg-sky-400 animate-pulse align-baseline rounded-[1px]" />
                             </>
-                          ) : !hasBeenSpoken && isLatestTurn && isInterviewerSpeaking ? (
+                          ) : !hasBeenSpoken && isLatestTurn && mode === 'VOICE' && isInterviewerSpeaking ? (
                             <>
-                              {typedText}
+                              {voiceTypedText}
                               <span className="inline-block w-1.5 h-3.5 ml-1 bg-sky-400 animate-pulse align-baseline rounded-[1px]" />
                             </>
                           ) : !hasBeenSpoken && isLatestTurn && mode === 'VOICE' && !isInterviewerSpeaking ? (

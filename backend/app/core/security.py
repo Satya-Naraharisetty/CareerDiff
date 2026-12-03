@@ -2,6 +2,7 @@
 
 import hashlib
 import hmac
+import os
 import secrets
 import uuid
 from collections.abc import Callable
@@ -162,14 +163,12 @@ async def get_current_user(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    # Local development bypass token handler
+    # Local development bypass token handler (strictly local dev + explicit SKIP_AUTH opt-in)
     if credentials.credentials == "dev-local-bypass-token":
-        if settings.environment != "production":
-            stmt_dev = select(User).where(User.email == "venkatnaraharisetty.01@gmail.com")
+        skip_auth = os.getenv("SKIP_AUTH", "").lower() in ("1", "true", "yes")
+        if settings.is_local_dev and skip_auth:
+            stmt_dev = select(User).where(User.email == "dev@careerdiff.local")
             dev_user = (await db.execute(stmt_dev)).scalar_one_or_none()
-            if not dev_user:
-                stmt_dev = select(User).order_by(User.created_at.desc())
-                dev_user = (await db.execute(stmt_dev)).scalars().first()
             if dev_user:
                 return dev_user
 

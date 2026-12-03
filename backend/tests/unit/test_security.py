@@ -130,3 +130,39 @@ def test_invalid_bypass_token_rejected() -> None:
         decode_access_token("dev-local-bypass-token")
     assert exc_info.value.status_code == 401
     assert "Invalid authentication token" in exc_info.value.detail
+
+
+@pytest.mark.asyncio
+async def test_dev_bypass_token_requires_local_dev_and_skip_auth(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify get_current_user rejects dev-local-bypass-token unless local dev AND SKIP_AUTH=true."""
+    from unittest.mock import AsyncMock
+
+    from fastapi.security import HTTPAuthorizationCredentials
+
+    from app.core.config import Settings
+    from app.core.security import get_current_user
+
+    creds = HTTPAuthorizationCredentials(scheme="Bearer", credentials="dev-local-bypass-token")
+    mock_db = AsyncMock()
+
+    # Non-local environment (e.g. staging) with SKIP_AUTH=true must still reject bypass token
+    monkeypatch.setenv("SKIP_AUTH", "true")
+    monkeypatch.setattr(
+        "app.core.security.settings",
+        Settings(environment="staging", jwt_secret_key="x" * 32),
+    )
+    with pytest.raises(HTTPException) as exc_info:
+        await get_current_user(credentials=creds, db=mock_db)
+    assert exc_info.value.status_code == 401
+
+    # Local dev without SKIP_AUTH=true must also reject bypass token
+    monkeypatch.delenv("SKIP_AUTH", raising=False)
+    monkeypatch.setattr(
+        "app.core.security.settings",
+        Settings(environment="development", jwt_secret_key="x" * 32),
+    )
+    with pytest.raises(HTTPException) as exc_info2:
+        await get_current_user(credentials=creds, db=mock_db)
+    assert exc_info2.value.status_code == 401

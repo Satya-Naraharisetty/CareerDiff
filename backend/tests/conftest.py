@@ -10,6 +10,8 @@ os.environ["DATABASE_URL"] = os.environ.get(
     "TEST_DATABASE_URL", "postgresql+asyncpg://careerdiff:postgres@localhost:5432/careerdiff_test"
 )
 os.environ["REDIS_URL"] = os.environ.get("TEST_REDIS_URL", "redis://localhost:6379/15")
+# Keep integration tests deterministic and offline unless explicitly mocked in a test.
+os.environ["GEMINI_API_KEY"] = ""
 
 import pytest  # noqa: E402
 from httpx import ASGITransport, AsyncClient  # noqa: E402

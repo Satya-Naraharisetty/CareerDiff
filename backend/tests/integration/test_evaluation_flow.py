@@ -203,3 +203,34 @@ async def test_full_interview_completion_outbox_and_evaluation_flow(
     assert kafka_claim is not None
     assert kafka_claim["status"] in ("VERIFIED", "VAGUE")
 
+
+@pytest.mark.asyncio
+async def test_evaluate_marks_uncompleted_interview_completed(
+    async_client: AsyncClient,
+) -> None:
+    """Verify POST /evaluate transitions an uncompleted interview to COMPLETED with finished_at."""
+    token, _ = await register_candidate_with_resume(async_client)
+    headers = {"Authorization": f"Bearer {token}"}
+
+    async with async_session_factory() as session:
+        role = (
+            await session.execute(select(JobRole).where(JobRole.slug == "backend-engineering"))
+        ).scalar_one()
+        role_id = role.id
+
+    create_res = await async_client.post(
+        "/api/v1/interviews",
+        json={"role_id": str(role_id), "target_seniority": "SENIOR", "duration_minutes": 15, "mode": "TEXT"},
+        headers=headers,
+    )
+    assert create_res.status_code == 201
+    interview_id = create_res.json()["interview_id"]
+
+    eval_res = await async_client.post(f"/api/v1/interviews/{interview_id}/evaluate", headers=headers)
+    assert eval_res.status_code == 200
+
+    detail_res = await async_client.get(f"/api/v1/interviews/{interview_id}", headers=headers)
+    assert detail_res.status_code == 200
+    assert detail_res.json()["state"] == "COMPLETED"
+    assert detail_res.json()["finished_at"] is not None
+

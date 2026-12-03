@@ -68,19 +68,20 @@ export class PcmPlayer {
   private progressInterval: number | null = null;
   private utteranceStartTime: number = 0;
   private totalUtteranceDuration: number = 0;
+  private unlockHandler: (() => void) | null = null;
 
   constructor(sampleRate: number = 24000) {
     this.sampleRate = sampleRate;
 
     // Autoplay Policy Unlock: Chrome requires user interaction to resume AudioContext
     if (typeof window !== 'undefined') {
-      const unlock = () => {
+      this.unlockHandler = () => {
         if (this.audioCtx && this.audioCtx.state === 'suspended') {
           this.audioCtx.resume().catch(() => {});
         }
       };
       ['click', 'keydown', 'touchstart', 'pointerdown'].forEach((evt) => {
-        window.addEventListener(evt, unlock, { once: false, passive: true });
+        window.addEventListener(evt, this.unlockHandler!, { once: false, passive: true });
       });
     }
   }
@@ -291,6 +292,12 @@ export class PcmPlayer {
 
   close(): void {
     this.stopAll();
+    if (this.unlockHandler && typeof window !== 'undefined') {
+      ['click', 'keydown', 'touchstart', 'pointerdown'].forEach((evt) => {
+        window.removeEventListener(evt, this.unlockHandler!);
+      });
+      this.unlockHandler = null;
+    }
     if (this.audioCtx && this.audioCtx.state !== 'closed') {
       this.audioCtx.close().catch(() => { });
       this.audioCtx = null;
@@ -320,6 +327,7 @@ export class PcmRecorder {
   private sourceNode: MediaStreamAudioSourceNode | null = null;
   private onDataChunk: ((pcm16: ArrayBuffer) => void) | null = null;
   private onVolumeChange: ((level: number) => void) | null = null;
+  private unlockHandler: (() => void) | null = null;
 
   /** Returns the acquired MediaStream so other consumers (e.g. SpeechRecognition) can share it. */
   getStream(): MediaStream | null {
@@ -364,13 +372,18 @@ export class PcmRecorder {
     if (this.audioCtx.state === 'suspended') {
       await this.audioCtx.resume().catch(() => {});
     }
-    const unlockRecorderCtx = () => {
+    if (this.unlockHandler && typeof window !== 'undefined') {
+      ['click', 'keydown', 'touchstart', 'pointerdown'].forEach((evt) => {
+        window.removeEventListener(evt, this.unlockHandler!);
+      });
+    }
+    this.unlockHandler = () => {
       if (this.audioCtx && this.audioCtx.state === 'suspended') {
         this.audioCtx.resume().catch(() => {});
       }
     };
     ['click', 'keydown', 'touchstart', 'pointerdown'].forEach((evt) => {
-      window.addEventListener(evt, unlockRecorderCtx, { once: false, passive: true });
+      window.addEventListener(evt, this.unlockHandler!, { once: false, passive: true });
     });
     const sampleRate = this.audioCtx.sampleRate;
 
@@ -469,6 +482,12 @@ export class PcmRecorder {
   }
 
   stop(): void {
+    if (this.unlockHandler && typeof window !== 'undefined') {
+      ['click', 'keydown', 'touchstart', 'pointerdown'].forEach((evt) => {
+        window.removeEventListener(evt, this.unlockHandler!);
+      });
+      this.unlockHandler = null;
+    }
     if (this.workletNode) {
       this.workletNode.disconnect();
       this.workletNode = null;

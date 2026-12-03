@@ -242,8 +242,8 @@ async def test_websocket_pcm_speech_turn_and_vad_finalization(async_client: Asyn
 
         assert partial_msg["type"] == "transcript_partial"
 
-        # Send 24 trailing silence frames (1,200 ms) to trigger turn finalization
-        for _ in range(24):
+        # Send 30 trailing silence frames (1,500 ms) to trigger turn finalization
+        for _ in range(30):
             ws.send_bytes(silence_frame)
 
         # Drain any remaining partial transcripts until transcript_final is confirmed

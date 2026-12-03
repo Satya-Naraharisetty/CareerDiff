@@ -90,7 +90,7 @@ async def test_evaluator_rubric_scoring_and_evidence_grounding() -> None:
         candidate_speech = (
             "In our distributed architecture, we partitioned Kafka topics with consistent hashing "
             "to prevent partition skew. We configured min.insync.replicas=2 for durability "
-            "and eliminate latency spikes under heavy concurrent write loads."
+            "and to eliminate tail latency spikes under heavy concurrent write workloads."
         )
         turn0 = InterviewTurn(
             interview_id=interview.id,

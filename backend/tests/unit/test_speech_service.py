@@ -107,6 +107,18 @@ async def test_stt_gemini_none_text_handling(monkeypatch: pytest.MonkeyPatch) ->
     assert res == ""
 
 
+def test_tts_pcm_cache_is_bounded() -> None:
+    """Verify TTSService._PCM_CACHE evicts oldest entries at capacity."""
+    TTSService._PCM_CACHE.clear()
+    limit = TTSService._MAX_PCM_CACHE_ENTRIES
+    for i in range(limit + 5):
+        TTSService._cache_pcm(f"k:{i}", b"x")
+    assert len(TTSService._PCM_CACHE) == limit
+    assert "k:0" not in TTSService._PCM_CACHE
+    assert f"k:{limit + 4}" in TTSService._PCM_CACHE
+    TTSService._PCM_CACHE.clear()
+
+
 @pytest.mark.asyncio
 async def test_stt_gemini_silence_tokens_handling(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify STTService filters out Gemini silence tokens such as [silence] or empty string."""

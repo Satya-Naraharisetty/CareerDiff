@@ -2,6 +2,7 @@
 
 import math
 import struct
+
 import pytest
 
 from app.services.audio_vad import AudioVadProcessor
@@ -237,6 +238,7 @@ def test_conversational_rms_speech_detection() -> None:
 async def test_stt_transcribe_final_mock_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify STTService returns mock fallback for >=1.0s audio in development/testing."""
     from unittest.mock import MagicMock
+
     from app.services.speech_service import STTService
 
     mock_settings = MagicMock()

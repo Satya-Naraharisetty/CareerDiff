@@ -2,8 +2,6 @@
 
 import asyncio
 import logging
-import math
-import struct
 from collections.abc import AsyncGenerator
 
 import httpx
@@ -78,9 +76,12 @@ class STTService:
         # Attempt Gemini multimodal audio transcription if gemini_api_key is configured
         if settings.gemini_api_key and audio_bytes and len(audio_bytes) >= 6400:
             try:
-                import io, wave
-                from app.core.llm import make_genai_client
+                import io
+                import wave
+
                 from google.genai import types
+
+                from app.core.llm import make_genai_client
 
                 wav_io = io.BytesIO()
                 with wave.open(wav_io, "wb") as wf:
@@ -152,11 +153,11 @@ class STTService:
 
                     if raw_txt:
                         logger.info("STT transcribe_final: Gemini recognized %d chars: '%s'", len(raw_txt), raw_txt[:60])
-                        return raw_txt
+                        return str(raw_txt)
             except Exception as exc:
                 logger.warning("Gemini audio transcription error: %s", exc)
 
-        if allow_mock_fallback and duration_sec >= 0.35:
+        if allow_mock_fallback and duration_sec >= 0.3:
             logger.info("STT transcribe_final: mock fallback activated for %.2fs audio", duration_sec)
             return (
                 "I have been designing and building scalable distributed backend systems, "
@@ -197,6 +198,13 @@ class TTSService:
     ]
 
     _PCM_CACHE: dict[str, bytes] = {}
+    _MAX_PCM_CACHE_ENTRIES: int = 64
+
+    @classmethod
+    def _cache_pcm(cls, key: str, pcm_raw: bytes) -> None:
+        if key not in cls._PCM_CACHE and len(cls._PCM_CACHE) >= cls._MAX_PCM_CACHE_ENTRIES:
+            cls._PCM_CACHE.pop(next(iter(cls._PCM_CACHE)))
+        cls._PCM_CACHE[key] = pcm_raw
 
     @classmethod
     def get_candidate_voices(cls, voice_name: str | None = None) -> list[str]:
@@ -226,7 +234,7 @@ class TTSService:
 
             try:
                 import edge_tts
-                import miniaudio
+                import miniaudio  # type: ignore[import-untyped]
 
                 communicate = edge_tts.Communicate(clean_text, neural_voice)
                 audio_chunks: list[bytes] = []
@@ -237,8 +245,8 @@ class TTSService:
                 if audio_chunks:
                     mp3_bytes = b"".join(audio_chunks)
                     decoded = miniaudio.decode(mp3_bytes, nchannels=1, sample_rate=cls.SAMPLE_RATE)
-                    pcm_raw = decoded.samples.tobytes()
-                    cls._PCM_CACHE[cache_key] = pcm_raw
+                    pcm_raw = bytes(decoded.samples.tobytes())
+                    cls._cache_pcm(cache_key, pcm_raw)
                     logger.info(
                         "[TTS] Prewarmed and cached %d neural PCM bytes for voice '%s'",
                         len(pcm_raw),
@@ -310,9 +318,8 @@ class TTSService:
                 if audio_chunks:
                     mp3_bytes = b"".join(audio_chunks)
                     decoded = miniaudio.decode(mp3_bytes, nchannels=1, sample_rate=cls.SAMPLE_RATE)
-                    pcm_raw = decoded.samples.tobytes()
-                    cls._PCM_CACHE[cache_key] = pcm_raw
-
+                    pcm_raw = bytes(decoded.samples.tobytes())
+                    cls._cache_pcm(cache_key, pcm_raw)
                     chunk_size = int(cls.SAMPLE_RATE * (chunk_duration_ms / 1000) * cls.BYTES_PER_SAMPLE)
                     total_len = len(pcm_raw)
                     logger.info(

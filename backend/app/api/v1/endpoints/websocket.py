@@ -39,7 +39,10 @@ async def interview_voice_gateway(
     redis = get_redis_client()
     settings = get_settings()
     current_tts_task: asyncio.Task[None] | None = None
+    partial_stt_task: asyncio.Task[None] | None = None
     tts_abort_event = asyncio.Event()
+    ws_send_lock = asyncio.Lock()
+    turn_finalize_lock = asyncio.Lock()
     live_bridge: GeminiLiveBridge | None = None
     gemini_live_task: asyncio.Task[None] | None = None
     logger.info("WebSocket connection request received for interview %s (ticket: %s)", interview_id, bool(ticket))
@@ -142,21 +145,23 @@ async def interview_voice_gateway(
                 )
                 logger.info("[VOICE GATEWAY] Initialized Turn 0 WARMUP greeting for interview %s", interview_id)
             elif interview.state == InterviewState.WARMUP.value and len(interview.turns) >= 1:
-                # Reconnection / refresh sync: emit existing Turn 0 text for UI sync, and stream prewarmed audio if Turn 0
-                turn_0 = interview.turns[0]
+                # Reconnection / refresh sync: emit latest interviewer turn for UI sync, or stream prewarmed Turn 0
                 if len(interview.turns) == 1:
-                    initial_tts_text = turn_0.transcript
+                    initial_tts_text = interview.turns[0].transcript
                 else:
-                    # Mid-session reconnect: restore current turn display
+                    latest_int_turn = next(
+                        (t for t in reversed(interview.turns) if t.speaker == "INTERVIEWER"),
+                        interview.turns[0],
+                    )
                     await websocket.send_json(
                         {
                             "type": "interviewer_speaking",
-                            "turn_index": turn_0.turn_index,
-                            "action": "WARMUP",
-                            "question_text": turn_0.transcript,
+                            "turn_index": latest_int_turn.turn_index,
+                            "action": latest_int_turn.action_taken or "WARMUP",
+                            "question_text": latest_int_turn.transcript,
                         }
                     )
-                logger.info("[VOICE GATEWAY] Resumed and synchronized Turn 0 WARMUP greeting for interview %s", interview_id)
+                logger.info("[VOICE GATEWAY] Resumed and synchronized WARMUP state for interview %s", interview_id)
             elif interview.state == InterviewState.WARMUP.value and len(interview.turns) == 0:
                 turn_0 = await TurnService.start_interview(db, interview_id)
                 initial_tts_text = turn_0.transcript
@@ -271,20 +276,29 @@ async def interview_voice_gateway(
         if live_bridge:
             gemini_live_task = asyncio.create_task(pump_gemini_live_events())
 
+        async def ws_send_json(payload: dict[str, Any]) -> None:
+            async with ws_send_lock:
+                await websocket.send_json(payload)
+
+        async def ws_send_bytes(data: bytes) -> None:
+            async with ws_send_lock:
+                await websocket.send_bytes(data)
+
         # Spawn initial Turn 0 TTS streaming in background with preemption support
         if initial_tts_text:
             tts_text = initial_tts_text
+            initial_abort = tts_abort_event
 
             async def stream_initial_pcm() -> None:
                 try:
                     logger.info("Synthesizing and streaming Turn 0 ElevenLabs-quality neural audio for interview %s...", interview_id)
                     pcm_raw = await TTSService.prewarm(tts_text, voice_name=voice)
-                    if tts_abort_event.is_set():
+                    if initial_abort.is_set():
                         return
                     if pcm_raw:
                         duration_ms = int(len(pcm_raw) / (TTSService.SAMPLE_RATE * TTSService.BYTES_PER_SAMPLE) * 1000)
                         # Synchronized dispatch: emit interviewer_speaking together with exact audio duration
-                        await websocket.send_json(
+                        await ws_send_json(
                             {
                                 "type": "interviewer_speaking",
                                 "turn_index": active_interviewer_turn_index,
@@ -295,11 +309,12 @@ async def interview_voice_gateway(
                         )
                         chunk_size = TTSService.CHUNK_SIZE_BYTES
                         for offset in range(0, len(pcm_raw), chunk_size):
-                            if tts_abort_event.is_set():
+                            if initial_abort.is_set():
                                 break
-                            await websocket.send_bytes(pcm_raw[offset : offset + chunk_size])
-                        if not tts_abort_event.is_set():
-                            await websocket.send_json(
+                            await ws_send_bytes(pcm_raw[offset : offset + chunk_size])
+                            await asyncio.sleep(0.01)
+                        if not initial_abort.is_set():
+                            await ws_send_json(
                                 {
                                     "type": "interviewer_audio_done",
                                     "turn_index": active_interviewer_turn_index,
@@ -307,7 +322,7 @@ async def interview_voice_gateway(
                             )
                     else:
                         logger.info("[VOICE GATEWAY] No server PCM audio available; signaling browser TTS fallback for Turn 0")
-                        await websocket.send_json(
+                        await ws_send_json(
                             {
                                 "type": "interviewer_speaking",
                                 "turn_index": active_interviewer_turn_index,
@@ -315,7 +330,7 @@ async def interview_voice_gateway(
                                 "question_text": tts_text,
                             }
                         )
-                        await websocket.send_json(
+                        await ws_send_json(
                             {
                                 "type": "tts_fallback_browser",
                                 "turn_index": active_interviewer_turn_index,
@@ -336,7 +351,7 @@ async def interview_voice_gateway(
                 current_tts_task.cancel()
                 current_tts_task = None
                 cutoff_ms = int(time.time() * 1000)
-                await websocket.send_json(
+                await ws_send_json(
                     {
                         "type": "interviewer_interrupted",
                         "turn_index": active_interviewer_turn_index,
@@ -347,114 +362,116 @@ async def interview_voice_gateway(
         # Helper to execute downstream turn transition and stream audio response
         # Wrapped with defensive error handling to prevent gateway disconnections
         async def handle_turn_finalization(candidate_text: str, duration_ms: int) -> None:
-            nonlocal current_tts_task, active_interviewer_turn_index
-            try:
-                logger.info(
-                    "[TURN FINALIZATION] Finalizing turn for interview %s (%d chars, duration: %sms)",
-                    interview_id,
-                    len(candidate_text or ""),
-                    duration_ms,
-                )
-                await cancel_active_tts()
+            nonlocal current_tts_task, active_interviewer_turn_index, tts_abort_event
+            async with turn_finalize_lock:
+                try:
+                    logger.info(
+                        "[TURN FINALIZATION] Finalizing turn for interview %s (%d chars, duration: %sms)",
+                        interview_id,
+                        len(candidate_text or ""),
+                        duration_ms,
+                    )
+                    await cancel_active_tts()
 
-                async with async_session_factory() as db:
-                    interviewer_reply = await TurnService.process_candidate_turn(
-                        db=db,
-                        interview_id=interview_id,
-                        request=CandidateTurnRequest(
-                            transcript=candidate_text, duration_ms=duration_ms
-                        ),
+                    async with async_session_factory() as db:
+                        interviewer_reply = await TurnService.process_candidate_turn(
+                            db=db,
+                            interview_id=interview_id,
+                            request=CandidateTurnRequest(
+                                transcript=candidate_text, duration_ms=duration_ms
+                            ),
+                        )
+
+                    active_interviewer_turn_index = interviewer_reply.turn_index
+                    logger.info(
+                        "[TURN SERVICE] Response ready: Turn #%d (%s)",
+                        interviewer_reply.turn_index,
+                        interviewer_reply.action_taken.value,
                     )
 
-                active_interviewer_turn_index = interviewer_reply.turn_index
-                logger.info(
-                    "[TURN SERVICE] Response ready: Turn #%d (%s)",
-                    interviewer_reply.turn_index,
-                    interviewer_reply.action_taken.value,
-                )
+                    # Stream outbound 100ms PCM chunks with preemption support (fresh event per utterance)
+                    utterance_abort = asyncio.Event()
+                    tts_abort_event = utterance_abort
 
-                # Stream outbound 100ms PCM chunks with preemption support
-                tts_abort_event.clear()
-
-                async def stream_response_pcm() -> None:
-                    try:
-                        logger.info("[TTS] Synthesizing and streaming neural audio for Turn #%d...", interviewer_reply.turn_index)
-                        pcm_raw = await TTSService.prewarm(interviewer_reply.transcript, voice_name=voice)
-                        if tts_abort_event.is_set():
-                            return
-                        if pcm_raw:
-                            duration_ms = int(len(pcm_raw) / (TTSService.SAMPLE_RATE * TTSService.BYTES_PER_SAMPLE) * 1000)
-                            await websocket.send_json(
-                                {
-                                    "type": "interviewer_speaking",
-                                    "turn_index": interviewer_reply.turn_index,
-                                    "action": interviewer_reply.action_taken.value,
-                                    "question_text": interviewer_reply.transcript,
-                                    "duration_ms": duration_ms,
-                                }
-                            )
-                            chunk_size = TTSService.CHUNK_SIZE_BYTES
-                            for offset in range(0, len(pcm_raw), chunk_size):
-                                if tts_abort_event.is_set():
-                                    break
-                                await websocket.send_bytes(pcm_raw[offset : offset + chunk_size])
-                            if not tts_abort_event.is_set():
-                                await websocket.send_json(
+                    async def stream_response_pcm() -> None:
+                        try:
+                            logger.info("[TTS] Synthesizing and streaming neural audio for Turn #%d...", interviewer_reply.turn_index)
+                            pcm_raw = await TTSService.prewarm(interviewer_reply.transcript, voice_name=voice)
+                            if utterance_abort.is_set():
+                                return
+                            if pcm_raw:
+                                duration_ms = int(len(pcm_raw) / (TTSService.SAMPLE_RATE * TTSService.BYTES_PER_SAMPLE) * 1000)
+                                await ws_send_json(
                                     {
-                                        "type": "interviewer_audio_done",
+                                        "type": "interviewer_speaking",
                                         "turn_index": interviewer_reply.turn_index,
+                                        "action": interviewer_reply.action_taken.value,
+                                        "question_text": interviewer_reply.transcript,
+                                        "duration_ms": duration_ms,
                                     }
                                 )
-                        else:
-                            logger.info("[TTS] No server PCM audio available; signaling browser TTS fallback for Turn #%d", interviewer_reply.turn_index)
-                            await websocket.send_json(
-                                {
-                                    "type": "interviewer_speaking",
-                                    "turn_index": interviewer_reply.turn_index,
-                                    "action": interviewer_reply.action_taken.value,
-                                    "question_text": interviewer_reply.transcript,
-                                }
-                            )
-                            await websocket.send_json(
-                                {
-                                    "type": "tts_fallback_browser",
-                                    "turn_index": interviewer_reply.turn_index,
-                                    "question_text": interviewer_reply.transcript,
-                                }
-                            )
-                    except asyncio.CancelledError:
+                                chunk_size = TTSService.CHUNK_SIZE_BYTES
+                                for offset in range(0, len(pcm_raw), chunk_size):
+                                    if utterance_abort.is_set():
+                                        break
+                                    await ws_send_bytes(pcm_raw[offset : offset + chunk_size])
+                                    await asyncio.sleep(0.01)
+                                if not utterance_abort.is_set():
+                                    await ws_send_json(
+                                        {
+                                            "type": "interviewer_audio_done",
+                                            "turn_index": interviewer_reply.turn_index,
+                                        }
+                                    )
+                            else:
+                                logger.info("[TTS] No server PCM audio available; signaling browser TTS fallback for Turn #%d", interviewer_reply.turn_index)
+                                await ws_send_json(
+                                    {
+                                        "type": "interviewer_speaking",
+                                        "turn_index": interviewer_reply.turn_index,
+                                        "action": interviewer_reply.action_taken.value,
+                                        "question_text": interviewer_reply.transcript,
+                                    }
+                                )
+                                await ws_send_json(
+                                    {
+                                        "type": "tts_fallback_browser",
+                                        "turn_index": interviewer_reply.turn_index,
+                                        "question_text": interviewer_reply.transcript,
+                                    }
+                                )
+                        except asyncio.CancelledError:
+                            pass
+
+                    current_tts_task = asyncio.create_task(stream_response_pcm())
+
+                    # If interview completed, notify UI and close session
+                    if interviewer_reply.session_state == InterviewState.COMPLETED.value:
+                        logger.info("[INTERVIEW ENGINE] Interview %s reached COMPLETED state", interview_id)
+                        await ws_send_json(
+                            {
+                                "type": "state_change",
+                                "previous_state": "CONCLUDING",
+                                "new_state": "COMPLETED",
+                                "active_competency": None,
+                            }
+                        )
+                except Exception as exc:
+                    logger.exception("[ERROR] Error in turn finalization for %s: %s", interview_id, exc)
+                    try:
+                        await ws_send_json(
+                            {
+                                "type": "error",
+                                "code": "TURN_PROCESSING_ERROR",
+                                "message": f"Turn processing issue: {type(exc).__name__}: {exc}",
+                                "fatal": False,
+                            }
+                        )
+                    except Exception:
                         pass
-
-                current_tts_task = asyncio.create_task(stream_response_pcm())
-
-                # If interview completed, notify UI and close session
-                if interviewer_reply.session_state == InterviewState.COMPLETED.value:
-                    logger.info("[INTERVIEW ENGINE] Interview %s reached COMPLETED state", interview_id)
-                    await websocket.send_json(
-                        {
-                            "type": "state_change",
-                            "previous_state": "CONCLUDING",
-                            "new_state": "COMPLETED",
-                            "active_competency": None,
-                        }
-                    )
-            except Exception as exc:
-                logger.exception("[ERROR] Error in turn finalization for %s: %s", interview_id, exc)
-                try:
-                    await websocket.send_json(
-                        {
-                            "type": "error",
-                            "code": "TURN_PROCESSING_ERROR",
-                            "message": f"Turn processing issue: {type(exc).__name__}: {exc}",
-                            "fatal": False,
-                        }
-                    )
-                except Exception:
-                    pass
 
         # 5. Continuous Frame Multiplexing Loop
         audio_chunks_received = 0
-        partial_stt_task: asyncio.Task | None = None
         last_partial_time = 0.0
         last_finalized_turn_index = -1
         while True:
@@ -531,14 +548,17 @@ async def interview_voice_gateway(
                                     return
                                 if interim and interim.strip():
                                     clean_text = interim.strip()
-                                    logger.info("[STT] Candidate interim partial transcript: '%s'", clean_text)
-                                    await websocket.send_json(
-                                        {
-                                            "type": "transcript_partial",
-                                            "turn_index": tidx,
-                                            "text": clean_text,
-                                        }
-                                    )
+                                    async with ws_send_lock:
+                                        if tidx <= last_finalized_turn_index:
+                                            return
+                                        logger.info("[STT] Candidate interim partial transcript: '%s'", clean_text)
+                                        await websocket.send_json(
+                                            {
+                                                "type": "transcript_partial",
+                                                "turn_index": tidx,
+                                                "text": clean_text,
+                                            }
+                                        )
                             except asyncio.CancelledError:
                                 pass
                             except Exception as err:
@@ -565,7 +585,7 @@ async def interview_voice_gateway(
                         turn_idx = active_interviewer_turn_index + 1
                         last_finalized_turn_index = turn_idx
                         logger.info("Candidate turn finalized via VAD (%d chars, %dms): '%s'", len(transcript), dur_ms, transcript[:80])
-                        await websocket.send_json(
+                        await ws_send_json(
                             {
                                 "type": "transcript_final",
                                 "turn_index": turn_idx,
@@ -626,7 +646,7 @@ async def interview_voice_gateway(
                         turn_idx = active_interviewer_turn_index + 1
                         last_finalized_turn_index = turn_idx
                         logger.info("Finalizing turn from speech_stopped event (%d chars, %dms): '%s'", len(transcript), dur_ms, transcript[:80])
-                        await websocket.send_json(
+                        await ws_send_json(
                             {
                                 "type": "transcript_final",
                                 "turn_index": turn_idx,
@@ -648,7 +668,7 @@ async def interview_voice_gateway(
                         else:
                             turn_idx = active_interviewer_turn_index + 1
                             last_finalized_turn_index = turn_idx
-                            await websocket.send_json(
+                            await ws_send_json(
                                 {
                                     "type": "transcript_final",
                                     "turn_index": turn_idx,
@@ -660,7 +680,7 @@ async def interview_voice_gateway(
                             await handle_turn_finalization(candidate_text, 0)
 
                 elif event_type == "ping":
-                    await websocket.send_json(
+                    await ws_send_json(
                         {
                             "type": "pong",
                             "timestamp": payload.get("timestamp"),
@@ -688,6 +708,8 @@ async def interview_voice_gateway(
             gemini_live_task.cancel()
         if live_bridge:
             await live_bridge.close()
+        if partial_stt_task and not partial_stt_task.done():
+            partial_stt_task.cancel()
         if current_tts_task and not current_tts_task.done():
             tts_abort_event.set()
             current_tts_task.cancel()

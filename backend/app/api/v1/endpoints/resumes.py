@@ -1,6 +1,9 @@
 """Resume upload, text ingestion, and profile claim intelligence endpoints."""
 
+import io
 import uuid
+import xml.etree.ElementTree as ET
+import zipfile
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
 from sqlalchemy import select
@@ -38,6 +41,22 @@ router = APIRouter()
 
 MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024  # 10 MB
 ALLOWED_EXTENSIONS = (".pdf", ".docx", ".txt")
+
+
+def _extract_docx_text(content: bytes) -> str:
+    """Extract plain text paragraphs from a DOCX archive's word/document.xml."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(content)) as zf:
+            xml_bytes = zf.read("word/document.xml")
+        root = ET.fromstring(xml_bytes)
+        ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+        paragraphs = [
+            "".join(node.text for node in p.iter(f"{ns}t") if node.text)
+            for p in root.iter(f"{ns}p")
+        ]
+        return "\n".join(line for line in paragraphs if line.strip())
+    except Exception:
+        return ""
 
 
 def validate_uploaded_document_content(content: bytes, filename: str) -> None:
@@ -143,15 +162,16 @@ async def upload_resume(
     # 4. Store document
     s3_key, file_hash = upload_resume_document(filename, content)
 
-    # 5. Extract text via PyMuPDF
+    # 5. Extract text via PyMuPDF (PDF), XML parser (DOCX), or UTF-8 (TXT)
     raw_text = ""
     if lower_filename.endswith(".pdf"):
         try:
             raw_text, _ = extract_text_from_pdf_bytes(content)
         except Exception:
             raw_text = content.decode("utf-8", errors="ignore")
+    elif lower_filename.endswith(".docx"):
+        raw_text = _extract_docx_text(content)
     else:
-        # Fallback for plain text or docx bytes
         raw_text = content.decode("utf-8", errors="ignore")
 
     # 6. Extract claims with Unicode character provenance

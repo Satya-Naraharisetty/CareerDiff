@@ -9,6 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.core.config import get_settings
 from app.models.interview import BlueprintTopic, Interview, InterviewBlueprint, InterviewTurn
 from app.models.resume import Resume, ResumeClaim
 from app.models.user import CandidateProfile, User
@@ -57,7 +58,12 @@ class TurnService:
             )
 
         if interview.state != InterviewState.CREATED.value:
-            # Idempotency invariant: If already started and Turn 0 exists, return existing Turn 0 safely
+            if interview.state != InterviewState.WARMUP.value:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Cannot start interview in state '{interview.state}'. Expected 'CREATED' or 'WARMUP'.",
+                )
+            # Idempotency invariant: If already in WARMUP and Turn 0 exists, return existing Turn 0 safely
             if interview.turns:
                 for t in interview.turns:
                     if t.turn_index == 0:
@@ -76,16 +82,10 @@ class TurnService:
                 logger.info("[TURN SERVICE] Reusing existing Turn 0 from database for interview %s", interview_id)
                 return existing_turns[0]
 
-            if interview.state == InterviewState.WARMUP.value:
-                logger.info(
-                    "[TURN SERVICE] Interview %s in WARMUP without existing turns; generating initial Turn 0.",
-                    interview_id,
-                )
-            else:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"Cannot start interview in state '{interview.state}'. Expected 'CREATED' or 'WARMUP'.",
-                )
+            logger.info(
+                "[TURN SERVICE] Interview %s in WARMUP without existing turns; generating initial Turn 0.",
+                interview_id,
+            )
 
         # Transition state machine CREATED -> WARMUP if not already in WARMUP
         if interview.state == InterviewState.CREATED.value:
@@ -169,7 +169,7 @@ class TurnService:
         request: CandidateTurnRequest,
     ) -> InterviewerTurnResponse:
         """Process candidate turn: commit first, evaluate policy, and generate next question."""
-        # 1. Fetch interview with blueprint, topics, and existing turns
+        # 1. Fetch and row-lock interview so concurrent turn submissions serialize on turn_index
         stmt = (
             select(Interview)
             .options(
@@ -177,6 +177,7 @@ class TurnService:
                 selectinload(Interview.turns),
             )
             .where(Interview.id == interview_id)
+            .with_for_update()
         )
         result = await db.execute(stmt)
         interview = result.scalar_one_or_none()
@@ -452,7 +453,7 @@ class TurnService:
         )
 
         # Trigger immediate in-process outbox processing if interview completed
-        if interview.state == InterviewState.COMPLETED.value:
+        if interview.state == InterviewState.COMPLETED.value and get_settings().environment != "testing":
             OutboxPoller.trigger_dispatch_in_background()
 
         return InterviewerTurnResponse(

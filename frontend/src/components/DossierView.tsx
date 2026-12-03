@@ -767,19 +767,22 @@ export const DossierView: React.FC<DossierViewProps> = ({ onReset }) => {
   // Fetch History Progression
   useEffect(() => {
     let isMounted = true;
-    setIsLoadingHistory(true);
-    interviewsApi
-      .listHistory()
-      .then((data) => {
+    const loadHistory = async () => {
+      await Promise.resolve();
+      if (!isMounted) return;
+      setIsLoadingHistory(true);
+      try {
+        const data = await interviewsApi.listHistory();
         if (!isMounted) return;
         setHistoryData(data);
         setIsLoadingHistory(false);
-      })
-      .catch((err) => {
+      } catch (err) {
         if (!isMounted) return;
         console.warn('Failed to load interview history:', err);
         setIsLoadingHistory(false);
-      });
+      }
+    };
+    void loadHistory();
     return () => {
       isMounted = false;
     };
@@ -798,10 +801,6 @@ export const DossierView: React.FC<DossierViewProps> = ({ onReset }) => {
     const startedAt = Date.now();
     const POLL_INTERVAL_MS = 3000;
     const MAX_WAIT_MS = 5 * 60 * 1000;
-    setIsLoadingReport(true);
-    setReportError(null);
-    setIsReportEmpty(false);
-    setPendingSeconds(0);
 
     // Only target the active interview from store if the user hasn't explicitly chosen
     // a session AND the active interview was actually completed (i.e. waiting to be scored).
@@ -812,7 +811,15 @@ export const DossierView: React.FC<DossierViewProps> = ({ onReset }) => {
       targetId = interviewId;
     }
 
-    async function fetchOrPollReport() {
+    async function fetchOrPollReport(isInitial = false) {
+      if (isInitial) {
+        await Promise.resolve();
+        if (!isMounted) return;
+        setIsLoadingReport(true);
+        setReportError(null);
+        setIsReportEmpty(false);
+        setPendingSeconds(0);
+      }
       try {
         const data = targetId
           ? await interviewsApi.getReport(targetId)
@@ -883,7 +890,7 @@ export const DossierView: React.FC<DossierViewProps> = ({ onReset }) => {
       }
     }
 
-    fetchOrPollReport();
+    void fetchOrPollReport(true);
     return () => {
       isMounted = false;
       if (pollTimeoutId) {

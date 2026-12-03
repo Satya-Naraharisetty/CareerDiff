@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import { interviewsApi } from '../lib/api';
 import { PcmPlayer, PcmRecorder } from '../lib/audio';
 import { BrowserSpeechRecognizer } from '../lib/speechRecognition';
+import { LocalWhisperRecognizer } from '../lib/localWhisper';
 import { BrowserSpeechSynthesizer } from '../lib/speechSynthesis';
 import type {
   EngineAction,
@@ -72,9 +73,12 @@ let activeWs: WebSocket | null = null;
 let pcmPlayer: PcmPlayer | null = null;
 let pcmRecorder: PcmRecorder | null = null;
 let speechRecognizer: BrowserSpeechRecognizer | null = null;
+let localWhisper: LocalWhisperRecognizer | null = null;
 let intentionalClose = false;
+let connectGeneration = 0;
 let reconnectAttempts = 0;
 let reconnectTimer: number | null = null;
+let audioDoneTimer: number | null = null;
 const MAX_RECONNECT_ATTEMPTS = 3;
 
 export const useInterviewStore = create<InterviewStoreState>((set, get) => ({
@@ -261,11 +265,14 @@ export const useInterviewStore = create<InterviewStoreState>((set, get) => ({
     const { interviewId } = get();
     if (!interviewId) return;
 
+    const myGen = ++connectGeneration;
+    intentionalClose = false;
     set({ wsStatus: 'connecting', error: null });
 
     try {
       // 1. Get single-use ephemeral ticket from Redis
       const ticketRes = await interviewsApi.getWsTicket(interviewId);
+      if (myGen !== connectGeneration || intentionalClose) return;
 
       // 2. Build full WebSocket URL with dynamic host support
       let wsBase = `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}`;
@@ -346,7 +353,12 @@ export const useInterviewStore = create<InterviewStoreState>((set, get) => ({
                 });
                 break;
               case 'interviewer_audio_done':
-                setTimeout(() => {
+                if (audioDoneTimer) {
+                  clearTimeout(audioDoneTimer);
+                }
+                audioDoneTimer = window.setTimeout(() => {
+                  audioDoneTimer = null;
+                  if (intentionalClose) return;
                   if (pcmPlayer && pcmPlayer.activeSourcesCount() === 0) {
                     set({ isInterviewerSpeaking: false });
                     if (get().mode === 'VOICE' && !get().isRecording) {
@@ -383,6 +395,9 @@ export const useInterviewStore = create<InterviewStoreState>((set, get) => ({
               case 'transcript_final':
                 if (speechRecognizer) {
                   speechRecognizer.stop();
+                }
+                if (localWhisper) {
+                  localWhisper.stop();
                 }
                 if (pcmRecorder) {
                   pcmRecorder.stop();
@@ -428,6 +443,10 @@ export const useInterviewStore = create<InterviewStoreState>((set, get) => ({
                 });
                 break;
               case 'interviewer_speaking':
+                if (audioDoneTimer) {
+                  clearTimeout(audioDoneTimer);
+                  audioDoneTimer = null;
+                }
                 if (get().isRecording) {
                   get().stopVoiceRecording();
                 }
@@ -467,6 +486,10 @@ export const useInterviewStore = create<InterviewStoreState>((set, get) => ({
                 });
                 break;
               case 'interviewer_interrupted':
+                if (audioDoneTimer) {
+                  clearTimeout(audioDoneTimer);
+                  audioDoneTimer = null;
+                }
                 BrowserSpeechSynthesizer.stop();
                 if (pcmPlayer) {
                   pcmPlayer.stopAll();
@@ -586,10 +609,27 @@ export const useInterviewStore = create<InterviewStoreState>((set, get) => ({
           pcmRecorder = new PcmRecorder();
         }
 
+        const useLocalWhisper = !BrowserSpeechRecognizer.isSupported();
+        if (useLocalWhisper) {
+          if (!localWhisper) {
+            localWhisper = new LocalWhisperRecognizer();
+          }
+          localWhisper.start((liveText) => {
+            if (!get().isMicMuted && liveText.trim()) {
+              set({ partialTranscript: liveText.trim() });
+            }
+          });
+        }
+
         await pcmRecorder.start(
           (chunk) => {
-            if (activeWs && activeWs.readyState === WebSocket.OPEN && !get().isMicMuted) {
-              activeWs.send(chunk);
+            if (!get().isMicMuted) {
+              if (useLocalWhisper) {
+                localWhisper?.pushPcm16(chunk);
+              }
+              if (activeWs && activeWs.readyState === WebSocket.OPEN) {
+                activeWs.send(chunk);
+              }
             }
           },
           (level) => {
@@ -626,6 +666,12 @@ export const useInterviewStore = create<InterviewStoreState>((set, get) => ({
       const recognized = speechRecognizer.stop();
       if (recognized && recognized.trim()) {
         spokenTranscript = recognized.trim();
+      }
+    }
+    if (localWhisper) {
+      const whisperText = localWhisper.stop();
+      if (whisperText && whisperText.length > (spokenTranscript?.length || 0)) {
+        spokenTranscript = whisperText;
       }
     }
 
@@ -712,6 +758,10 @@ export const useInterviewStore = create<InterviewStoreState>((set, get) => ({
   },
 
   bargeIn: () => {
+    if (audioDoneTimer) {
+      clearTimeout(audioDoneTimer);
+      audioDoneTimer = null;
+    }
     // 1. Instant local playback cutoff (<150ms preemption)
     BrowserSpeechSynthesizer.stop();
     if (pcmPlayer) {
@@ -737,6 +787,11 @@ export const useInterviewStore = create<InterviewStoreState>((set, get) => ({
 
   disconnectVoiceSession: () => {
     intentionalClose = true;
+    connectGeneration += 1;
+    if (audioDoneTimer) {
+      clearTimeout(audioDoneTimer);
+      audioDoneTimer = null;
+    }
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
@@ -746,6 +801,10 @@ export const useInterviewStore = create<InterviewStoreState>((set, get) => ({
     if (speechRecognizer) {
       speechRecognizer.abort();
       speechRecognizer = null;
+    }
+    if (localWhisper) {
+      localWhisper.dispose();
+      localWhisper = null;
     }
     if (pcmRecorder) {
       pcmRecorder.stop();

@@ -6,11 +6,12 @@ background workers, FastAPI HTTP endpoints, and WebSocket voice pipelines.
 
 import logging
 import sys
+from typing import TextIO
 
 from app.core.config import get_settings
 
 
-class FlushingStreamHandler(logging.StreamHandler):
+class FlushingStreamHandler(logging.StreamHandler[TextIO]):
     """StreamHandler that forcibly flushes every log record immediately to the terminal."""
 
     def emit(self, record: logging.LogRecord) -> None:
