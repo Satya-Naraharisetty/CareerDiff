@@ -529,7 +529,7 @@ async def interview_voice_gateway(
                     now_ts = time.time()
                     if (
                         vad.is_candidate_speaking
-                        and len(vad.audio_buffer) >= 9600
+                        and len(vad.audio_buffer) >= 11200
                         and (now_ts - last_partial_time >= 1.5)
                         and (partial_stt_task is None or partial_stt_task.done())
                     ):
