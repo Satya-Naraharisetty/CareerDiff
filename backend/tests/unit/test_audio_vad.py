@@ -242,7 +242,6 @@ async def test_stt_transcribe_final_mock_fallback(monkeypatch: pytest.MonkeyPatc
     from app.services.speech_service import STTService
 
     mock_settings = MagicMock()
-    mock_settings.deepgram_api_key = None
     mock_settings.gemini_api_key = None
     monkeypatch.setattr("app.services.speech_service.get_settings", lambda: mock_settings)
 

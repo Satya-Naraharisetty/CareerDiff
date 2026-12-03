@@ -406,7 +406,7 @@ class TurnGenerator:
         interviewer_last_question: str | None = None,
         interviewer_name: str | None = None,
     ) -> TurnGenerationResult:
-        """Generate question using Gemini (gemini-3.8-flash) if available, falling back safely to deterministic rules."""
+        """Generate question using Gemini (gemini-3.5-flash) if available, falling back safely to deterministic rules."""
         chosen_archetype = archetype or cls.resolve_archetype(
             action=action,
             turn_index=turn_index,

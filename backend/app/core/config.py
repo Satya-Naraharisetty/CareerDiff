@@ -102,7 +102,7 @@ class Settings(BaseModel):
 
     gemini_api_key: str | None = Field(default_factory=lambda: os.getenv("GEMINI_API_KEY") or None)
     gemini_turn_model: str = Field(
-        default_factory=lambda: os.getenv("GEMINI_TURN_MODEL", "gemini-3.8-flash")
+        default_factory=lambda: os.getenv("GEMINI_TURN_MODEL", "gemini-3.5-flash")
     )
     gemini_live_model: str = Field(
         default_factory=lambda: os.getenv("GEMINI_LIVE_MODEL", "gemini-3.8-live-extended-thinking")
@@ -114,16 +114,7 @@ class Settings(BaseModel):
         default_factory=lambda: os.getenv("ENABLE_GEMINI_LIVE", "false").lower() == "true"
     )
     gemini_eval_model: str = Field(
-        default_factory=lambda: os.getenv("GEMINI_EVAL_MODEL", "gemini-4-argon")
-    )
-    deepgram_api_key: str | None = Field(
-        default_factory=lambda: os.getenv("DEEPGRAM_API_KEY") or None
-    )
-    cartesia_api_key: str | None = Field(
-        default_factory=lambda: os.getenv("CARTESIA_API_KEY") or None
-    )
-    elevenlabs_api_key: str | None = Field(
-        default_factory=lambda: os.getenv("ELEVENLABS_API_KEY") or None
+        default_factory=lambda: os.getenv("GEMINI_EVAL_MODEL", "gemini-3.5-flash")
     )
 
     cors_origins: list[str] = Field(

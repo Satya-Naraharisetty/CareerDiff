@@ -74,7 +74,7 @@ class AssessmentReport(Base):
     )
     model_used: Mapped[str] = mapped_column(
         String(100),
-        default="gemini-4-argon",
+        default="gemini-3.5-flash",
         nullable=False,
     )
     overall_score: Mapped[float | None] = mapped_column(

@@ -103,7 +103,10 @@ async def _find_recommended_role(
         if disc_lower in role.name.lower() or disc_lower in role.slug.lower():
             return role.id, role.name
 
-    # Default to first available active role
+    # Default to Fullstack Engineering when available, else first active role
+    for role in roles:
+        if role.slug == "fullstack-engineering":
+            return role.id, role.name
     return roles[0].id, roles[0].name
 
 

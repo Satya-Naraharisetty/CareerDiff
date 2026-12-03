@@ -230,9 +230,17 @@ export const InterviewSetup: React.FC<InterviewSetupProps> = ({ onStartInterview
     async function initData() {
       try {
         const rolesRes = await rolesApi.list();
-        setRoles(rolesRes.items || []);
-        if (rolesRes.items?.length > 0) {
-          setSelectedRole(rolesRes.items[0]);
+        const loadedRoles = rolesRes.items || [];
+        setRoles(loadedRoles);
+        if (loadedRoles.length > 0) {
+          const defaultFullstack =
+            loadedRoles.find(
+              (r) =>
+                r.slug === 'fullstack-engineering' ||
+                r.name.toLowerCase().includes('fullstack') ||
+                r.name.toLowerCase().includes('full-stack')
+            ) || loadedRoles[0];
+          setSelectedRole(defaultFullstack);
         }
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : 'Failed to load setup catalog';
@@ -272,13 +280,8 @@ export const InterviewSetup: React.FC<InterviewSetupProps> = ({ onStartInterview
       setResumeAnalysis(analysis);
       setSeniority(analysis.detected_seniority);
       setResumeSuccessMsg(
-        `Resume parsed successfully! Extracted ${analysis.claims.length} technical claims and ${analysis.verified_skills.length} skills.`
+        `Resume stored & ready for analysis (${analysis.claims.length} claims and ${analysis.verified_skills.length} skills indexed).`
       );
-
-      if (analysis.recommended_role_id) {
-        const matched = roles.find((r) => r.id === analysis.recommended_role_id);
-        if (matched) setSelectedRole(matched);
-      }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to analyze resume';
       setError(msg);
@@ -312,13 +315,8 @@ export const InterviewSetup: React.FC<InterviewSetupProps> = ({ onStartInterview
       setResumeAnalysis(analysis);
       setSeniority(analysis.detected_seniority);
       setResumeSuccessMsg(
-        `Resume parsed successfully! Extracted ${analysis.claims.length} technical claims and ${analysis.verified_skills.length} skills.`
+        `Resume stored & ready for analysis (${analysis.claims.length} claims and ${analysis.verified_skills.length} skills indexed).`
       );
-
-      if (analysis.recommended_role_id) {
-        const matched = roles.find((r) => r.id === analysis.recommended_role_id);
-        if (matched) setSelectedRole(matched);
-      }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to analyze resume';
       setError(msg);
@@ -867,7 +865,14 @@ export const InterviewSetup: React.FC<InterviewSetupProps> = ({ onStartInterview
                   <Briefcase className="h-3.5 w-3.5 text-zinc-400" /> Phase 2: Target Calibration (Paste JD or Pick Discipline)
                 </h2>
 
-              <div className="flex rounded-lg bg-zinc-950 p-1 border border-zinc-800 self-start sm:self-auto">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-950/40 px-2.5 py-1 text-[11px] font-mono text-emerald-300">
+                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                    Active Track: {jdAnalysis ? jdAnalysis.extracted_title : (selectedRole?.name || 'Fullstack Engineering')}
+                    {!jdAnalysis && selectedRole?.slug === 'fullstack-engineering' && ' (Default)'}
+                  </span>
+
+                  <div className="flex rounded-lg bg-zinc-950 p-1 border border-zinc-800 self-start sm:self-auto">
                 <button
                   type="button"
                   onClick={() => setTargetTab('jd')}
@@ -893,6 +898,7 @@ export const InterviewSetup: React.FC<InterviewSetupProps> = ({ onStartInterview
                   Choose Discipline
                 </button>
               </div>
+            </div>
             </div>
 
             {targetTab === 'jd' ? (
@@ -1023,7 +1029,14 @@ export const InterviewSetup: React.FC<InterviewSetupProps> = ({ onStartInterview
                               : 'border-zinc-800 bg-zinc-950/60 hover:border-zinc-700 hover:bg-zinc-900/50'
                           }`}
                         >
-                          <div className="font-semibold text-zinc-100 text-xs sm:text-sm">{role.name}</div>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold text-zinc-100 text-xs sm:text-sm">{role.name}</span>
+                            {role.slug === 'fullstack-engineering' && (
+                              <span className="rounded bg-emerald-950/70 border border-emerald-700/60 px-1.5 py-0.5 text-[10px] font-mono text-emerald-300">
+                                Default
+                              </span>
+                            )}
+                          </div>
                           <p className="mt-1 text-xs text-zinc-400 line-clamp-2">
                             {role.description || 'Core technical interview evaluation.'}
                           </p>
@@ -1664,7 +1677,7 @@ export const InterviewSetup: React.FC<InterviewSetupProps> = ({ onStartInterview
                   {mode === 'VOICE' ? 'Live Voice (WS)' : 'Text Turn Mode'}
                 </div>
                 <p className="text-[11px] text-zinc-500 font-sans truncate">
-                  Neural 24kHz Studio Audio
+                  Gemini 3.8 Live Extended Thinking
                 </p>
               </div>
             </div>

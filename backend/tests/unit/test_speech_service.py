@@ -56,9 +56,8 @@ async def test_stt_gemini_model_fallback(monkeypatch: pytest.MonkeyPatch) -> Non
     from unittest.mock import AsyncMock, MagicMock
 
     mock_settings = MagicMock()
-    mock_settings.deepgram_api_key = None
     mock_settings.gemini_api_key = "fake_key"
-    mock_settings.gemini_turn_model = "gemini-3.8-flash"
+    mock_settings.gemini_turn_model = "gemini-3.5-flash-lite"
     monkeypatch.setattr("app.services.speech_service.get_settings", lambda: mock_settings)
 
     mock_client = MagicMock()
@@ -80,7 +79,7 @@ async def test_stt_gemini_model_fallback(monkeypatch: pytest.MonkeyPatch) -> Non
     assert res == "I have built high-throughput microservices in Go."
     assert generate_mock.call_count == 2
     assert generate_mock.call_args_list[0].kwargs["model"] == "gemini-3.5-flash"
-    assert generate_mock.call_args_list[1].kwargs["model"] == "gemini-3.8-flash"
+    assert generate_mock.call_args_list[1].kwargs["model"] == "gemini-3.5-flash-lite"
 
 
 @pytest.mark.asyncio
@@ -89,9 +88,8 @@ async def test_stt_gemini_none_text_handling(monkeypatch: pytest.MonkeyPatch) ->
     from unittest.mock import AsyncMock, MagicMock
 
     mock_settings = MagicMock()
-    mock_settings.deepgram_api_key = None
     mock_settings.gemini_api_key = "fake_key"
-    mock_settings.gemini_turn_model = "gemini-3.8-flash"
+    mock_settings.gemini_turn_model = "gemini-3.5-flash-lite"
     monkeypatch.setattr("app.services.speech_service.get_settings", lambda: mock_settings)
 
     mock_client = MagicMock()
@@ -125,9 +123,8 @@ async def test_stt_gemini_silence_tokens_handling(monkeypatch: pytest.MonkeyPatc
     from unittest.mock import AsyncMock, MagicMock
 
     mock_settings = MagicMock()
-    mock_settings.deepgram_api_key = None
     mock_settings.gemini_api_key = "fake_key"
-    mock_settings.gemini_turn_model = "gemini-3.8-flash"
+    mock_settings.gemini_turn_model = "gemini-3.5-flash-lite"
     monkeypatch.setattr("app.services.speech_service.get_settings", lambda: mock_settings)
 
     mock_client = MagicMock()

@@ -27,6 +27,7 @@ class GeminiLiveEvent:
     event_type: str  # "input_transcript", "output_transcript", "audio_chunk", "interrupted", "turn_complete"
     text: str | None = None
     audio_bytes: bytes | None = None
+    is_final: bool = False
 
 
 SUPPORTED_VOICES = {"Puck", "Aoede"}
@@ -63,8 +64,23 @@ def build_live_system_instruction(
 
     policy = getattr(interview, "session_policy", {}) or {}
     company = "GlobalFinTech Corp"
-    if isinstance(policy, dict) and policy.get("target_company"):
-        company = policy["target_company"]
+    preferred_language = "Python"
+    company_persona = "STANDARD"
+    jd_summary = ""
+    ai_calibration: dict[str, Any] = {}
+    if isinstance(policy, dict):
+        if policy.get("target_company"):
+            company = str(policy["target_company"])
+        elif getattr(interview, "role", None) and getattr(interview.role, "name", None):
+            company = interview.role.name
+        if policy.get("preferred_language"):
+            preferred_language = str(policy["preferred_language"])
+        if policy.get("company_persona"):
+            company_persona = str(policy["company_persona"])
+        if policy.get("jd_text"):
+            jd_summary = str(policy["jd_text"])[:800]
+        if isinstance(policy.get("ai_calibration"), dict):
+            ai_calibration = policy["ai_calibration"]
     else:
         try:
             role = getattr(interview, "role", None)
@@ -114,11 +130,25 @@ def build_live_system_instruction(
     except Exception:
         pass
 
+    calibration_block = ""
+    if ai_calibration:
+        brief = ai_calibration.get("interviewer_brief") or ""
+        probes = ai_calibration.get("tailored_probes") or []
+        probes_text = "\n".join(f"- {p}" for p in probes) if isinstance(probes, list) else ""
+        if brief or probes_text:
+            calibration_block = (
+                f"Pre-Session Calibration Brief (Gemini 3.5 Flash):\n{brief}\n"
+                + (f"Suggested Technical Probes:\n{probes_text}\n\n" if probes_text else "\n")
+            )
+
     return (
         f"You are {interviewer_name}, Lead Technical Interviewer at {company}, conducting an interactive, live {seniority} engineering interview "
         f"with {candidate_name}.\n"
-        f"Your vocal style is {interviewer_style}.\n\n"
-        f"Interview Blueprint & Competencies:\n"
+        f"Your vocal style is {interviewer_style}.\n"
+        f"Target Persona: {company_persona} | Preferred Implementation Language: {preferred_language}\n\n"
+        + (f"Target Role / Job Description Context:\n{jd_summary}\n\n" if jd_summary else "")
+        + calibration_block
+        + f"Interview Blueprint & Competencies:\n"
         f"{topics_summary or '- Distributed Systems, Concurrency, and System Architecture'}\n\n"
         f"Candidate Resume Claims (Verify and explore these during relevant topics):\n"
         f"{claims_summary or '- Senior Software Engineer background'}\n\n"
@@ -197,10 +227,9 @@ class GeminiLiveBridge:
             opening_question=self.opening_question,
         )
 
-        # Prioritize configured live model (gemini-3.8-live) with fallback
+        # Prioritize configured live model (gemini-3.8-live-extended-thinking)
         model_candidates = [
             self.settings.gemini_live_model,
-            "gemini-3.8-live",
             "gemini-3.8-live-extended-thinking",
         ]
         # Deduplicate while preserving order
@@ -272,6 +301,7 @@ class GeminiLiveBridge:
                         yield GeminiLiveEvent(
                             event_type="input_transcript",
                             text=full_interim,
+                            is_final=False,
                         )
 
                     final_in = getattr(server_content, "input_transcription", None)
@@ -283,6 +313,7 @@ class GeminiLiveBridge:
                         yield GeminiLiveEvent(
                             event_type="input_transcript",
                             text=full_in,
+                            is_final=True,
                         )
 
                     # 3. Live Interviewer Audio & Transcription Output

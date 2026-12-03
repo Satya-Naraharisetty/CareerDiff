@@ -31,15 +31,15 @@ import { ApiError, interviewsApi } from '../lib/api';
 import { getScoreTheme } from '../lib/scoring';
 import { useInterviewStore } from '../stores/interviewStore';
 import { PerformanceHistoryModal } from './PerformanceHistoryModal';
+import { CompetencyVisuals } from './dashboard/CompetencyVisuals';
+import { TrendProgressionChart, type ChartDimension } from './dashboard/TrendProgressionChart';
 import type {
   AssessmentReportRead,
   AtsBreakdown,
   ClaimVerificationRead,
   ClaimVerificationStatus,
   CommunicationBreakdown,
-  CompetencyScoreRead,
   EvidenceType,
-  InterviewHistoryItemRead,
   InterviewHistoryResponse,
   TurnRetakeResponse,
 } from '../types';
@@ -734,8 +734,10 @@ const CompetencyLevelMeter: React.FC<{ score: number | null }> = ({ score }) => 
 };
 
 export const DossierView: React.FC<DossierViewProps> = ({ onReset }) => {
-  const { interviewId } = useInterviewStore();
-  const [dashboardTab, setDashboardTab] = useState<'overview' | 'dossier'>('overview');
+  const { interviewId, state: activeInterviewState } = useInterviewStore();
+  const [dashboardTab, setDashboardTab] = useState<'overview' | 'dossier'>(() =>
+    activeInterviewState === 'COMPLETED' && interviewId ? 'dossier' : 'overview'
+  );
   const [historyData, setHistoryData] = useState<InterviewHistoryResponse | null>(null);
   const [isLoadingHistory, setIsLoadingHistory] = useState<boolean>(true);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
@@ -748,7 +750,7 @@ export const DossierView: React.FC<DossierViewProps> = ({ onReset }) => {
   const [pendingSeconds, setPendingSeconds] = useState<number>(0);
   const [reloadKey, setReloadKey] = useState<number>(0);
 
-  const [chartDimension, setChartDimension] = useState<'rubric' | 'ats' | 'verbal' | 'composite'>('rubric');
+  const [chartDimension, setChartDimension] = useState<ChartDimension>('rubric');
   const [expandedCompId, setExpandedCompId] = useState<string | null>(null);
   const [copiedExcerptId, setCopiedExcerptId] = useState<string | null>(null);
   const [retakeModalState, setRetakeModalState] = useState<{
@@ -923,103 +925,6 @@ export const DossierView: React.FC<DossierViewProps> = ({ onReset }) => {
     return `${mins}m ${secs}s`;
   };
 
-  const renderRadarChart = (scores: CompetencyScoreRead[]) => {
-    if (!scores || scores.length < 3) return null;
-
-    const size = 260;
-    const center = size / 2;
-    const radius = 90;
-    const totalPoints = scores.length;
-    const angleStep = (Math.PI * 2) / totalPoints;
-
-    const polygonPoints = scores
-      .map((item, idx) => {
-        const value = item.score ? item.score / 4.0 : 0;
-        const currentRadius = radius * value;
-        const angle = idx * angleStep - Math.PI / 2;
-        const x = center + currentRadius * Math.cos(angle);
-        const y = center + currentRadius * Math.sin(angle);
-        return `${x},${y}`;
-      })
-      .join(' ');
-
-    return (
-      <div className="flex flex-col items-center justify-center p-4 w-full">
-        <svg
-          role="img"
-          aria-label={`Competency scores: ${scores
-            .map((sc) => `${sc.competency_name} ${sc.score ? `level ${sc.score} of 4` : 'not assessed'}`)
-            .join('; ')}`}
-          viewBox={`0 0 ${size} ${size}`}
-          className="w-full max-w-[260px] h-auto overflow-visible"
-        >
-          {[0.25, 0.5, 0.75, 1.0].map((ringLevel, rIdx) => (
-            <circle
-              key={rIdx}
-              cx={center}
-              cy={center}
-              r={radius * ringLevel}
-              fill="none"
-              stroke="#27272a"
-              strokeDasharray="3 3"
-              strokeWidth="1"
-            />
-          ))}
-
-          {scores.map((_, idx) => {
-            const angle = idx * angleStep - Math.PI / 2;
-            const x = center + radius * Math.cos(angle);
-            const y = center + radius * Math.sin(angle);
-            return (
-              <line
-                key={idx}
-                x1={center}
-                y1={center}
-                x2={x}
-                y2={y}
-                stroke="#27272a"
-                strokeWidth="1"
-              />
-            );
-          })}
-
-          <polygon
-            points={polygonPoints}
-            fill="rgba(52, 211, 153, 0.12)"
-            stroke="#34d399"
-            strokeWidth="2"
-          />
-
-          {scores.map((item, idx) => {
-            const angle = idx * angleStep - Math.PI / 2;
-            const labelRadius = radius + 22;
-            const x = center + labelRadius * Math.cos(angle);
-            const y = center + labelRadius * Math.sin(angle);
-            return (
-              <text
-                key={idx}
-                x={x}
-                y={y}
-                fill="#a1a1aa"
-                fontSize="10"
-                fontWeight="600"
-                textAnchor="middle"
-                dominantBaseline="central"
-                className="font-mono"
-              >
-                <title>{`${item.competency_name}: ${item.score ? `L${item.score}` : 'not assessed'}`}</title>
-                {item.competency_name.length > 14
-                  ? `${item.competency_name.slice(0, 12)}…`
-                  : item.competency_name}
-              </text>
-            );
-          })}
-        </svg>
-        <span className="mt-3 text-[11px] text-zinc-500 font-mono">Competency Mastery Distribution (L1 - L4)</span>
-      </div>
-    );
-  };
-
   const getEvidenceBadge = (type: EvidenceType) => {
     switch (type) {
       case 'POSITIVE_MASTERY':
@@ -1044,420 +949,6 @@ export const DossierView: React.FC<DossierViewProps> = ({ onReset }) => {
       case 'UNTESTED':
         return <span className="rounded-full bg-zinc-900 px-2.5 py-0.5 text-[11px] font-mono font-semibold text-zinc-400 border border-zinc-800">UNTESTED</span>;
     }
-  };
-
-  // Render Multi-Dimensional SVG Trend Progression Chart across sessions
-  const renderTrendChart = (items: InterviewHistoryItemRead[]) => {
-    // Sort scored sessions chronologically: oldest to newest
-    const scoredSessions = [...items]
-      .filter((item) => item.overall_score !== null && item.overall_score !== undefined)
-      .reverse();
-
-    const width = 680;
-    const height = 175;
-    const padX = 45;
-    const padY = 28;
-    const chartW = width - padX * 2;
-    const chartH = height - padY * 2;
-
-    // Helper to compute points for any dimension
-    const getDimensionPoints = (type: 'rubric' | 'ats' | 'verbal') => {
-      return scoredSessions.map((session, idx) => {
-        const x =
-          scoredSessions.length === 1
-            ? width / 2
-            : padX + (idx / Math.max(1, scoredSessions.length - 1)) * chartW;
-
-        let rawVal = 0;
-        let normalized = 0; // 0.0 to 1.0
-
-        if (type === 'rubric') {
-          rawVal = session.overall_score || 0;
-          normalized = Math.max(0, Math.min(1, (rawVal - 1.0) / 3.0));
-        } else if (type === 'ats') {
-          rawVal = session.ats_score || 0;
-          normalized = Math.max(0, Math.min(1, rawVal / 100));
-        } else {
-          rawVal = session.communication_score || 0;
-          normalized = Math.max(0, Math.min(1, rawVal / 100));
-        }
-
-        const y = padY + chartH - normalized * chartH;
-        return { x, y, rawVal, session, idx };
-      });
-    };
-
-    const rubricPoints = getDimensionPoints('rubric');
-    const atsPoints = getDimensionPoints('ats');
-    const verbalPoints = getDimensionPoints('verbal');
-
-    const rubricPolyline = rubricPoints.map((p) => `${p.x},${p.y}`).join(' ');
-    const atsPolyline = atsPoints.map((p) => `${p.x},${p.y}`).join(' ');
-    const verbalPolyline = verbalPoints.map((p) => `${p.x},${p.y}`).join(' ');
-
-    const currentPoints =
-      chartDimension === 'ats'
-        ? atsPoints
-        : chartDimension === 'verbal'
-        ? verbalPoints
-        : rubricPoints;
-
-    const currentPolyline =
-      chartDimension === 'ats'
-        ? atsPolyline
-        : chartDimension === 'verbal'
-        ? verbalPolyline
-        : rubricPolyline;
-
-    const themeColor =
-      chartDimension === 'ats'
-        ? '#38bdf8'
-        : chartDimension === 'verbal'
-        ? '#818cf8'
-        : '#10b981';
-
-    return (
-      <div className="rounded-xl border border-zinc-800 bg-zinc-950/80 p-5 space-y-4 font-mono shadow-sm">
-        {/* Header with Title and Dimension Toggle Controls */}
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-zinc-800/80 pb-3">
-          <div className="flex items-center gap-2">
-            <TrendingUp className="h-4 w-4" style={{ color: themeColor }} />
-            <div>
-              <span className="text-xs font-semibold text-zinc-100 font-sans">
-                Longitudinal Growth Trajectory &amp; Telemetry
-              </span>
-              <span className="text-[11px] text-zinc-500 block font-mono">
-                {scoredSessions.length} Assessed Interviews Over Time
-              </span>
-            </div>
-          </div>
-
-          {/* Metric Dimension Selector Tabs */}
-          <div className="flex items-center gap-1 bg-zinc-900 p-1 rounded-lg border border-zinc-800 text-[11px]">
-            <button
-              type="button"
-              onClick={() => setChartDimension('rubric')}
-              className={`px-2.5 py-1 rounded transition-colors ${
-                chartDimension === 'rubric'
-                  ? 'bg-zinc-800 text-emerald-400 font-semibold shadow-sm'
-                  : 'text-zinc-400 hover:text-zinc-200'
-              }`}
-            >
-              Rubric (1.0–4.0)
-            </button>
-            <button
-              type="button"
-              onClick={() => setChartDimension('ats')}
-              className={`px-2.5 py-1 rounded transition-colors ${
-                chartDimension === 'ats'
-                  ? 'bg-zinc-800 text-sky-400 font-semibold shadow-sm'
-                  : 'text-zinc-400 hover:text-zinc-200'
-              }`}
-            >
-              Resume &amp; ATS (%)
-            </button>
-            <button
-              type="button"
-              onClick={() => setChartDimension('verbal')}
-              className={`px-2.5 py-1 rounded transition-colors ${
-                chartDimension === 'verbal'
-                  ? 'bg-zinc-800 text-indigo-400 font-semibold shadow-sm'
-                  : 'text-zinc-400 hover:text-zinc-200'
-              }`}
-            >
-              Verbal Delivery
-            </button>
-            <button
-              type="button"
-              onClick={() => setChartDimension('composite')}
-              className={`px-2.5 py-1 rounded transition-colors ${
-                chartDimension === 'composite'
-                  ? 'bg-zinc-800 text-amber-400 font-semibold shadow-sm'
-                  : 'text-zinc-400 hover:text-zinc-200'
-              }`}
-            >
-              Multi-Metric Overlay
-            </button>
-          </div>
-        </div>
-
-        {/* Legend Indicator */}
-        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-400 font-sans pt-0.5">
-          {chartDimension === 'rubric' && (
-            <div className="flex items-center gap-3 font-mono">
-              <span className="flex items-center gap-1.5">
-                <span className="h-2 w-2 rounded-full bg-emerald-400" /> Senior Target (L3.0)
-              </span>
-              <span className="flex items-center gap-1.5">
-                <span className="h-2 w-2 rounded-full bg-indigo-400" /> Staff Level (L3.5)
-              </span>
-              <span className="text-zinc-500">Evaluated on Standard 4-Tier Rubric</span>
-            </div>
-          )}
-          {chartDimension === 'ats' && (
-            <div className="flex items-center gap-3 font-mono">
-              <span className="flex items-center gap-1.5">
-                <span className="h-2 w-2 rounded-full bg-sky-400" /> Strong Fit (80%)
-              </span>
-              <span className="flex items-center gap-1.5">
-                <span className="h-2 w-2 rounded-full bg-emerald-400" /> Verified Claims (90%)
-              </span>
-              <span className="text-zinc-500">Grounding across JD Requirements</span>
-            </div>
-          )}
-          {chartDimension === 'verbal' && (
-            <div className="flex items-center gap-3 font-mono">
-              <span className="flex items-center gap-1.5">
-                <span className="h-2 w-2 rounded-full bg-indigo-400" /> Articulate (85)
-              </span>
-              <span className="flex items-center gap-1.5">
-                <span className="h-2 w-2 rounded-full bg-sky-400" /> Clear &amp; Direct (70)
-              </span>
-              <span className="text-zinc-500">Zero-Biometrics (NYC LL144 &amp; EU AI Act)</span>
-            </div>
-          )}
-          {chartDimension === 'composite' && (
-            <div className="flex items-center gap-3 font-mono">
-              <span className="flex items-center gap-1.5">
-                <span className="h-2 w-2 rounded-full bg-emerald-400" /> Rubric Index
-              </span>
-              <span className="flex items-center gap-1.5">
-                <span className="h-2 w-2 rounded-full bg-sky-400" /> Resume &amp; ATS Match
-              </span>
-              <span className="flex items-center gap-1.5">
-                <span className="h-2 w-2 rounded-full bg-indigo-400" /> Verbal Fluency
-              </span>
-            </div>
-          )}
-          <span className="text-zinc-500 font-mono text-[10px]">
-            Click points to inspect dossier
-          </span>
-        </div>
-
-        {/* SVG Graph Canvas */}
-        <div className="w-full overflow-x-auto relative">
-          <svg viewBox={`0 0 ${width} ${height}`} className="w-full h-auto min-w-[540px]">
-            <defs>
-              <linearGradient id="rubricAreaGrad" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stopColor="#10b981" stopOpacity="0.32" />
-                <stop offset="100%" stopColor="#10b981" stopOpacity="0.0" />
-              </linearGradient>
-              <linearGradient id="atsAreaGrad" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stopColor="#38bdf8" stopOpacity="0.32" />
-                <stop offset="100%" stopColor="#38bdf8" stopOpacity="0.0" />
-              </linearGradient>
-              <linearGradient id="verbalAreaGrad" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stopColor="#818cf8" stopOpacity="0.32" />
-                <stop offset="100%" stopColor="#818cf8" stopOpacity="0.0" />
-              </linearGradient>
-            </defs>
-
-            {/* Horizontal Grid lines & Thresholds based on selected metric */}
-            {chartDimension === 'rubric' &&
-              [1.0, 2.0, 3.0, 3.5, 4.0].map((level) => {
-                const y = padY + chartH - ((level - 1.0) / 3.0) * chartH;
-                const isStaff = level === 3.5;
-                const isSenior = level === 3.0;
-                return (
-                  <g key={level}>
-                    <line
-                      x1={padX}
-                      y1={y}
-                      x2={width - padX}
-                      y2={y}
-                      stroke={isStaff ? '#818cf8' : isSenior ? '#34d399' : '#27272a'}
-                      strokeDasharray={isStaff || isSenior ? '4 4' : '2 2'}
-                      strokeWidth={isStaff || isSenior ? '1.2' : '1'}
-                      opacity={isStaff || isSenior ? '0.5' : '0.25'}
-                    />
-                    <text
-                      x={padX - 8}
-                      y={y + 3}
-                      fill={isStaff ? '#a5b4fc' : isSenior ? '#6ee7b7' : '#71717a'}
-                      fontSize="9"
-                      fontFamily="monospace"
-                      textAnchor="end"
-                    >
-                      {isStaff ? 'Staff 3.5' : isSenior ? 'Sr 3.0' : level.toFixed(1)}
-                    </text>
-                  </g>
-                );
-              })}
-
-            {(chartDimension === 'ats' || chartDimension === 'verbal' || chartDimension === 'composite') &&
-              [25, 50, 75, 85, 100].map((pct) => {
-                const y = padY + chartH - (pct / 100) * chartH;
-                const isTarget = pct === 85 || pct === 75;
-                return (
-                  <g key={pct}>
-                    <line
-                      x1={padX}
-                      y1={y}
-                      x2={width - padX}
-                      y2={y}
-                      stroke={isTarget ? '#38bdf8' : '#27272a'}
-                      strokeDasharray={isTarget ? '4 4' : '2 2'}
-                      strokeWidth={isTarget ? '1.2' : '1'}
-                      opacity={isTarget ? '0.45' : '0.25'}
-                    />
-                    <text
-                      x={padX - 8}
-                      y={y + 3}
-                      fill={isTarget ? '#38bdf8' : '#71717a'}
-                      fontSize="9"
-                      fontFamily="monospace"
-                      textAnchor="end"
-                    >
-                      {pct}%
-                    </text>
-                  </g>
-                );
-              })}
-
-            {scoredSessions.length === 0 && (
-              <text
-                x={width / 2}
-                y={height / 2}
-                fill="#71717a"
-                fontSize="11"
-                fontFamily="sans-serif"
-                textAnchor="middle"
-              >
-                Awaiting first scored interview • Benchmarked against Senior &amp; Staff industry standards
-              </text>
-            )}
-
-            {/* Single Dimension Rendering */}
-            {chartDimension !== 'composite' && scoredSessions.length >= 2 && (
-              <>
-                <polygon
-                  points={`${padX},${padY + chartH} ${currentPolyline} ${
-                    currentPoints[currentPoints.length - 1].x
-                  },${padY + chartH}`}
-                  fill={
-                    chartDimension === 'ats'
-                      ? 'url(#atsAreaGrad)'
-                      : chartDimension === 'verbal'
-                      ? 'url(#verbalAreaGrad)'
-                      : 'url(#rubricAreaGrad)'
-                  }
-                />
-                <polyline
-                  points={currentPolyline}
-                  fill="none"
-                  stroke={themeColor}
-                  strokeWidth="2.5"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
-              </>
-            )}
-
-            {/* Composite Overlay Mode: Render all 3 polylines */}
-            {chartDimension === 'composite' && scoredSessions.length >= 2 && (
-              <>
-                <polyline
-                  points={rubricPolyline}
-                  fill="none"
-                  stroke="#10b981"
-                  strokeWidth="2.5"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
-                <polyline
-                  points={atsPolyline}
-                  fill="none"
-                  stroke="#38bdf8"
-                  strokeWidth="2"
-                  strokeDasharray="4 2"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
-                <polyline
-                  points={verbalPolyline}
-                  fill="none"
-                  stroke="#818cf8"
-                  strokeWidth="2"
-                  strokeDasharray="2 2"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
-              </>
-            )}
-
-            {/* Points Rendering */}
-            {currentPoints.map((p) => {
-              const isSelected = p.session.id === (selectedSessionId || report?.interview_id);
-              const labelText =
-                chartDimension === 'rubric'
-                  ? p.rawVal.toFixed(1)
-                  : `${Math.round(p.rawVal)}${chartDimension === 'ats' ? '%' : ''}`;
-
-              return (
-                <g
-                  key={p.session.id}
-                  className="cursor-pointer group"
-                  onClick={() => handleSelectHistoricalSession(p.session.id)}
-                >
-                  <circle
-                    cx={p.x}
-                    cy={p.y}
-                    r={isSelected ? 6.5 : 5}
-                    fill={isSelected ? '#34d399' : themeColor}
-                    stroke="#09090b"
-                    strokeWidth="2"
-                    className="transition-all hover:scale-125"
-                  />
-                  <text
-                    x={p.x}
-                    y={p.y - 10}
-                    fill={isSelected ? '#34d399' : '#e4e4e7'}
-                    fontSize="10"
-                    fontWeight="bold"
-                    fontFamily="monospace"
-                    textAnchor="middle"
-                  >
-                    {labelText}
-                  </text>
-                  <text
-                    x={p.x}
-                    y={padY + chartH + 16}
-                    fill="#71717a"
-                    fontSize="9"
-                    fontFamily="monospace"
-                    textAnchor="middle"
-                  >
-                    #{p.idx + 1}
-                  </text>
-                </g>
-              );
-            })}
-          </svg>
-        </div>
-
-        {/* Bottom Trajectory Telemetry Summary */}
-        {scoredSessions.length >= 2 && (
-          <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-zinc-800/80 text-[11px] font-sans text-zinc-400">
-            <div className="flex items-center gap-2">
-              <span className="text-emerald-400 font-semibold font-mono">
-                {historyData?.score_improvement_delta && historyData.score_improvement_delta > 0
-                  ? `+${historyData.score_improvement_delta.toFixed(2)} Score Delta`
-                  : 'Upward Progression Active'}
-              </span>
-              <span>•</span>
-              <span>Consistent trajectory towards Staff (L3.5) calibration</span>
-            </div>
-            <div className="flex items-center gap-2 font-mono text-[10px] text-zinc-500">
-              <span>Oldest: L{scoredSessions[0].overall_score?.toFixed(1)}</span>
-              <span>→</span>
-              <span className="text-white font-bold">
-                Latest: L{scoredSessions[scoredSessions.length - 1].overall_score?.toFixed(1)}
-              </span>
-            </div>
-          </div>
-        )}
-      </div>
-    );
   };
 
   // Aggregated performance statistics
@@ -1819,12 +1310,20 @@ export const DossierView: React.FC<DossierViewProps> = ({ onReset }) => {
           </div>
 
           {/* Longitudinal Trajectory Progression Chart */}
-          {renderTrendChart(historyData?.items || [])}
+          <TrendProgressionChart
+            items={historyData?.items || []}
+            chartDimension={chartDimension}
+            onChangeDimension={setChartDimension}
+            selectedSessionId={selectedSessionId}
+            activeReportInterviewId={report?.interview_id}
+            scoreImprovementDelta={historyData?.score_improvement_delta}
+            onSelectSession={handleSelectHistoricalSession}
+          />
 
           {/* Competency Mastery & Immediate Focus Areas Grid */}
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-            {/* Left: Competency Topology Radar or Meters */}
-            <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-5 shadow-sm space-y-4">
+            {/* Left: Competency Topology Radar & Breakdown Bars */}
+            <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-5 shadow-sm space-y-4 lg:col-span-2">
               <div className="flex items-center justify-between border-b border-zinc-800 pb-2.5">
                 <h3 className="text-xs font-mono font-semibold uppercase tracking-wider text-zinc-200 flex items-center gap-1.5">
                   <Cpu className="h-3.5 w-3.5 text-emerald-400" />
@@ -1833,36 +1332,17 @@ export const DossierView: React.FC<DossierViewProps> = ({ onReset }) => {
                 <span className="text-[11px] font-mono text-zinc-500">Rubric L1–L4</span>
               </div>
 
-              {report?.competency_scores && report.competency_scores.length >= 3 ? (
-                <div>{renderRadarChart(report.competency_scores)}</div>
+              {report?.competency_scores && report.competency_scores.length > 0 ? (
+                <CompetencyVisuals scores={report.competency_scores} />
               ) : (
-                <div className="space-y-3 font-mono text-xs">
-                  {[
-                    { name: 'System Architecture & Boundaries', score: 3.8, level: 'Staff' },
-                    { name: 'Concurrency & Race Isolation', score: 3.5, level: 'Staff' },
-                    { name: 'Storage Engines & ACID Isolation', score: 3.2, level: 'Senior' },
-                    { name: 'Operational Failure Recovery & DLQ', score: 3.0, level: 'Senior' },
-                    { name: 'Technical Trade-off Articulation', score: 3.6, level: 'Staff' },
-                  ].map((comp, idx) => (
-                    <div key={idx} className="p-2.5 rounded-lg bg-zinc-950 border border-zinc-800/80 space-y-1.5">
-                      <div className="flex justify-between items-center">
-                        <span className="text-zinc-200 font-sans text-xs">{comp.name}</span>
-                        <span className="text-emerald-400 font-bold">{comp.level} (L{comp.score})</span>
-                      </div>
-                      <div className="h-1.5 w-full bg-zinc-800 rounded-full overflow-hidden">
-                        <div
-                          className="h-full bg-emerald-400"
-                          style={{ width: `${(comp.score / 4.0) * 100}%` }}
-                        />
-                      </div>
-                    </div>
-                  ))}
+                <div className="rounded-xl border border-dashed border-zinc-800 bg-zinc-950/60 p-6 text-center text-xs font-mono text-zinc-400">
+                  Complete an interview session to view your competency radar and breakdown bars.
                 </div>
               )}
             </div>
 
             {/* Right: Actionable High-Impact Gaps & Recommended Practice */}
-            <div className="lg:col-span-2 space-y-4">
+            <div className="space-y-4">
               <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-5 shadow-sm space-y-3">
                 <div className="flex items-center justify-between border-b border-zinc-800 pb-2.5">
                   <h3 className="text-xs font-mono font-semibold uppercase tracking-wider text-zinc-200 flex items-center gap-2">
@@ -2281,18 +1761,17 @@ export const DossierView: React.FC<DossierViewProps> = ({ onReset }) => {
                 />
               )}
 
-              {/* Middle Grid: Radar Chart + Strengths & Gaps */}
+              {/* Middle Grid: Radar & Bar Visualization + Strengths & Gaps */}
               <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-                {/* Radar Visualization */}
-                <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-6 backdrop-blur-sm shadow-sm flex flex-col items-center justify-center">
-                  <h3 className="text-xs font-mono font-semibold uppercase tracking-wider text-zinc-300 mb-2 flex items-center gap-1.5 self-start">
-                    <TrendingUp className="h-3.5 w-3.5 text-zinc-400" /> Competency Topology
+                <div className="lg:col-span-2 rounded-xl border border-zinc-800 bg-zinc-900/50 p-6 backdrop-blur-sm shadow-sm space-y-4">
+                  <h3 className="text-xs font-mono font-semibold uppercase tracking-wider text-zinc-300 flex items-center gap-1.5">
+                    <TrendingUp className="h-3.5 w-3.5 text-emerald-400" /> Competency Topology &amp; Mastery
                   </h3>
-                  {renderRadarChart(report.competency_scores)}
+                  <CompetencyVisuals scores={report.competency_scores} />
                 </div>
 
                 {/* Strengths & Knowledge Gaps */}
-                <div className="lg:col-span-2 space-y-4">
+                <div className="space-y-4">
                   <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-5 shadow-sm">
                     <h3 className="text-xs font-mono font-semibold uppercase tracking-wider text-zinc-200 mb-3 flex items-center gap-2">
                       <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />

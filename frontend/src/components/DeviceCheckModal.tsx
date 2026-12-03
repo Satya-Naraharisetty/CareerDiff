@@ -12,7 +12,6 @@ import {
   Volume2,
   X,
 } from 'lucide-react';
-import { BrowserSpeechRecognizer } from '../lib/speechRecognition';
 import { registerActiveStream } from '../lib/audio';
 
 interface DeviceCheckModalProps {
@@ -51,7 +50,7 @@ export const DeviceCheckModal: React.FC<DeviceCheckModalProps> = ({
   const analyserRef = useRef<AnalyserNode | null>(null);
   const animFrameRef = useRef<number | null>(null);
 
-  const hasSpeechApi = BrowserSpeechRecognizer.isSupported();
+  const hasAudioCapture = typeof navigator !== 'undefined' && !!navigator.mediaDevices?.getUserMedia;
 
   const cleanupStreams = useCallback(() => {
     if (animFrameRef.current) {
@@ -806,16 +805,16 @@ export const DeviceCheckModal: React.FC<DeviceCheckModalProps> = ({
               </button>
             </div>
 
-            {/* Real-Time Speech Recognition Check */}
+            {/* Real-Time Gemini Live Audio Engine Check */}
             <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-3 flex items-center justify-between text-xs font-mono">
-              <span className="text-zinc-400 text-[11px]">Real-Time Speech Engine:</span>
+              <span className="text-zinc-400 text-[11px]">Real-Time Voice Engine:</span>
               <span
                 className={`flex items-center gap-1 text-[11px] font-semibold ${
-                  hasSpeechApi ? 'text-emerald-400' : 'text-amber-400'
+                  hasAudioCapture ? 'text-emerald-400' : 'text-amber-400'
                 }`}
               >
                 <CheckCircle2 className="h-3.5 w-3.5" />
-                {hasSpeechApi ? 'Web Speech API Active' : 'Text Fallback Mode'}
+                {hasAudioCapture ? 'Gemini Live Audio Ready' : 'Text Fallback Mode'}
               </span>
             </div>
           </div>

@@ -189,17 +189,51 @@ async def interview_voice_gateway(
         if not opening_question and interviewer_turns:
             opening_question = interviewer_turns[-1].transcript
 
-        # Enable Gemini Live API (gemini-3.8-live) when configured
+        # Enable Gemini Live API (gemini-3.8-live-extended-thinking) when configured
         if settings.enable_gemini_live and settings.gemini_api_key and settings.environment != "testing":
             try:
                 live_bridge = GeminiLiveBridge(
                     interview,
                     voice_name=voice,
-                    opening_question=opening_question,
+                    opening_question=None if initial_tts_text else opening_question,
                 )
             except Exception as exc:
                 logger.warning("Could not initialize GeminiLiveBridge, using fallback: %s", exc)
                 live_bridge = None
+
+        # Shared candidate turn tracking across live_bridge, realtime_stt, and VAD
+        cand_final_emitted_turn_idx: int = -1
+        last_cand_transcript: str = ""
+        last_emitted_cand_text: str = ""
+        last_cand_duration_ms: int | None = None
+        cand_speech_bytes_in_round: int = 0
+        delivering_turn_0_via_live: bool = bool(live_bridge and initial_tts_text)
+
+        async def emit_candidate_final(turn_idx: int, text: str, duration_ms: int | None = None) -> None:
+            nonlocal cand_final_emitted_turn_idx, last_cand_transcript, last_emitted_cand_text
+            nonlocal last_cand_duration_ms, last_finalized_turn_index
+            clean = text.strip()
+            if not clean:
+                return
+            last_cand_transcript = clean
+            if duration_ms is not None:
+                last_cand_duration_ms = duration_ms
+            elif cand_speech_bytes_in_round > 0 and last_cand_duration_ms is None:
+                last_cand_duration_ms = int((cand_speech_bytes_in_round / 32000) * 1000)
+            if cand_final_emitted_turn_idx == turn_idx and last_emitted_cand_text == clean:
+                return
+            cand_final_emitted_turn_idx = turn_idx
+            last_finalized_turn_index = max(last_finalized_turn_index, turn_idx)
+            last_emitted_cand_text = clean
+            payload: dict[str, Any] = {
+                "type": "transcript_final",
+                "turn_index": turn_idx,
+                "speaker": "CANDIDATE",
+                "text": clean,
+            }
+            if duration_ms is not None:
+                payload["duration_ms"] = duration_ms
+            await ws_send_json(payload)
 
         # Start real-time Gemini streaming transcription session for instant word-by-word candidate captions
         if settings.gemini_api_key and settings.environment != "testing":
@@ -209,7 +243,11 @@ async def interview_voice_gateway(
                     return
                 async with ws_send_lock:
                     target_turn_idx = active_interviewer_turn_index + 1
-                    if gen != realtime_stt.turn_generation or target_turn_idx <= last_finalized_turn_index:
+                    if (
+                        gen != realtime_stt.turn_generation
+                        or target_turn_idx <= last_finalized_turn_index
+                        or cand_final_emitted_turn_idx >= target_turn_idx
+                    ):
                         return
                     logger.info("[STT LIVE] Candidate partial (%d chars): '%s'", len(clean_text), clean_text[:80])
                     await websocket.send_json(
@@ -225,111 +263,147 @@ async def interview_voice_gateway(
 
         async def pump_gemini_live_events() -> None:
             nonlocal active_interviewer_turn_index, last_finalized_turn_index
+            nonlocal last_cand_transcript, last_emitted_cand_text, delivering_turn_0_via_live
+            nonlocal last_cand_duration_ms, cand_speech_bytes_in_round
             if not live_bridge:
                 return
-            last_cand_transcript = ""
             last_interviewer_transcript = ""
-            cand_turn_finalized_for_round = False
 
             async def _ensure_candidate_turn_finalized() -> None:
-                nonlocal cand_turn_finalized_for_round, last_cand_transcript, last_finalized_turn_index
-                if cand_turn_finalized_for_round:
+                cand_turn_idx = active_interviewer_turn_index + 1
+                if cand_final_emitted_turn_idx >= cand_turn_idx:
                     return
-                cand_turn_finalized_for_round = True
                 live_stt_fallback = ""
                 if realtime_stt:
-                    live_stt_fallback = await realtime_stt.finalize_turn(timeout_s=0.1)
+                    live_stt_fallback = await realtime_stt.finalize_turn(timeout_s=0.3)
                 final_cand = last_cand_transcript.strip() or live_stt_fallback.strip()
                 if final_cand:
-                    last_cand_transcript = final_cand
-                    cand_turn_idx = active_interviewer_turn_index + 1
-                    last_finalized_turn_index = cand_turn_idx
-                    await ws_send_json(
-                        {
-                            "type": "transcript_final",
-                            "turn_index": cand_turn_idx,
-                            "speaker": "CANDIDATE",
-                            "text": final_cand,
-                        }
-                    )
+                    await emit_candidate_final(cand_turn_idx, final_cand)
+
+            async def _trigger_turn_0_greeting() -> None:
+                for _ in range(50):
+                    if live_bridge and live_bridge.is_active:
+                        await live_bridge.send_initial_greeting_prompt(cand_name)
+                        return
+                    await asyncio.sleep(0.1)
+
+            if delivering_turn_0_via_live:
+                asyncio.create_task(_trigger_turn_0_greeting())
 
             try:
                 async for event in live_bridge.connect():
                     if event.event_type == "input_transcript":
-                        if event.text:
-                            last_cand_transcript = event.text
-                            if not cand_turn_finalized_for_round:
-                                cand_turn_idx = active_interviewer_turn_index + 1
-                                if cand_turn_idx > last_finalized_turn_index:
+                        if event.text and event.text.strip():
+                            cand_turn_idx = active_interviewer_turn_index + 1
+                            clean_in = event.text.strip()
+                            last_cand_transcript = clean_in
+                            if cand_final_emitted_turn_idx < cand_turn_idx:
+                                if event.is_final:
+                                    await emit_candidate_final(cand_turn_idx, clean_in)
+                                elif cand_turn_idx > last_finalized_turn_index:
                                     await ws_send_json(
                                         {
                                             "type": "transcript_partial",
                                             "turn_index": cand_turn_idx,
-                                            "text": event.text,
+                                            "text": clean_in,
                                         }
                                     )
+                            elif event.is_final and cand_final_emitted_turn_idx == cand_turn_idx:
+                                # Refine already-emitted VAD turn in place if Gemini Live produced a cleaner final transcript
+                                await emit_candidate_final(cand_turn_idx, clean_in)
                     elif event.event_type == "output_transcript":
                         if event.text:
-                            await _ensure_candidate_turn_finalized()
+                            if not delivering_turn_0_via_live:
+                                await _ensure_candidate_turn_finalized()
                             last_interviewer_transcript = event.text
+                            out_turn_idx = 0 if delivering_turn_0_via_live else active_interviewer_turn_index + 2
                             await ws_send_json(
                                 {
                                     "type": "interviewer_speaking",
-                                    "turn_index": active_interviewer_turn_index + 2,
-                                    "action": "QUESTION",
+                                    "turn_index": out_turn_idx,
+                                    "action": "WARMUP" if delivering_turn_0_via_live else "QUESTION",
                                     "question_text": event.text,
                                 }
                             )
                     elif event.event_type == "audio_chunk":
                         if event.audio_bytes:
-                            await _ensure_candidate_turn_finalized()
+                            if not delivering_turn_0_via_live:
+                                await _ensure_candidate_turn_finalized()
                             await ws_send_bytes(event.audio_bytes)
                     elif event.event_type == "interrupted":
                         cutoff_ms = int(time.time() * 1000)
-                        cand_turn_finalized_for_round = False
                         last_interviewer_transcript = ""
+                        out_turn_idx = 0 if delivering_turn_0_via_live else active_interviewer_turn_index + 2
                         await ws_send_json(
                             {
                                 "type": "interviewer_interrupted",
-                                "turn_index": active_interviewer_turn_index + 2,
+                                "turn_index": out_turn_idx,
                                 "cutoff_timestamp_ms": cutoff_ms,
                             }
                         )
                     elif event.event_type == "turn_complete":
-                        await _ensure_candidate_turn_finalized()
+                        if not delivering_turn_0_via_live:
+                            await _ensure_candidate_turn_finalized()
+                        out_turn_idx = 0 if delivering_turn_0_via_live else active_interviewer_turn_index + 2
                         # Notify client that interviewer finished speaking so mic auto-activates
                         await ws_send_json(
                             {
                                 "type": "interviewer_audio_done",
-                                "turn_index": active_interviewer_turn_index + 2,
+                                "turn_index": out_turn_idx,
                             }
                         )
                         # Persist turns to PostgreSQL
                         try:
                             from app.models.interview import InterviewTurn
                             async with async_session_factory() as db:
-                                if last_cand_transcript:
-                                    db.add(InterviewTurn(
-                                        interview_id=interview_id,
-                                        turn_index=active_interviewer_turn_index + 1,
-                                        speaker="CANDIDATE",
-                                        transcript=last_cand_transcript,
-                                    ))
-                                if last_interviewer_transcript or event.text:
-                                    db.add(InterviewTurn(
-                                        interview_id=interview_id,
-                                        turn_index=active_interviewer_turn_index + 2,
-                                        speaker="INTERVIEWER",
-                                        transcript=event.text or last_interviewer_transcript,
-                                        action_taken="QUESTION",
-                                    ))
+                                if delivering_turn_0_via_live:
+                                    final_greet = (event.text or last_interviewer_transcript or "").strip()
+                                    if final_greet:
+                                        stmt_t0 = select(InterviewTurn).where(
+                                            InterviewTurn.interview_id == interview_id,
+                                            InterviewTurn.turn_index == 0,
+                                        )
+                                        existing_t0 = (await db.execute(stmt_t0)).scalar_one_or_none()
+                                        if existing_t0:
+                                            existing_t0.transcript = final_greet
+                                        else:
+                                            db.add(InterviewTurn(
+                                                interview_id=interview_id,
+                                                turn_index=0,
+                                                speaker="INTERVIEWER",
+                                                transcript=final_greet,
+                                                action_taken="WARMUP",
+                                            ))
+                                else:
+                                    if last_cand_transcript:
+                                        db.add(InterviewTurn(
+                                            interview_id=interview_id,
+                                            turn_index=active_interviewer_turn_index + 1,
+                                            speaker="CANDIDATE",
+                                            transcript=last_cand_transcript,
+                                            audio_duration_ms=last_cand_duration_ms,
+                                        ))
+                                    if last_interviewer_transcript or event.text:
+                                        db.add(InterviewTurn(
+                                            interview_id=interview_id,
+                                            turn_index=active_interviewer_turn_index + 2,
+                                            speaker="INTERVIEWER",
+                                            transcript=event.text or last_interviewer_transcript,
+                                            action_taken="QUESTION",
+                                        ))
                                 await db.commit()
                         except Exception as persist_err:
                             logger.warning("Error persisting Gemini Live turns: %s", persist_err)
 
-                        active_interviewer_turn_index += 2
-                        cand_turn_finalized_for_round = False
+                        if delivering_turn_0_via_live:
+                            delivering_turn_0_via_live = False
+                            active_interviewer_turn_index = 0
+                        else:
+                            active_interviewer_turn_index += 2
                         last_cand_transcript = ""
+                        last_emitted_cand_text = ""
+                        last_cand_duration_ms = None
+                        cand_speech_bytes_in_round = 0
                         last_interviewer_transcript = ""
             except asyncio.CancelledError:
                 pass
@@ -339,14 +413,14 @@ async def interview_voice_gateway(
         if live_bridge:
             gemini_live_task = asyncio.create_task(pump_gemini_live_events())
 
-        # Spawn initial Turn 0 TTS streaming in background with preemption support
-        if initial_tts_text:
+        # Spawn initial Turn 0 fallback streaming only when Gemini Live is not delivering Turn 0
+        if initial_tts_text and not delivering_turn_0_via_live:
             tts_text = initial_tts_text
             initial_abort = tts_abort_event
 
             async def stream_initial_pcm() -> None:
                 try:
-                    logger.info("Synthesizing and streaming Turn 0 ElevenLabs-quality neural audio for interview %s...", interview_id)
+                    logger.info("Synthesizing and streaming Turn 0 fallback audio for interview %s...", interview_id)
                     pcm_raw = await TTSService.prewarm(tts_text, voice_name=voice)
                     if initial_abort.is_set():
                         return
@@ -569,15 +643,22 @@ async def interview_voice_gateway(
                     last_partial_time = 0.0
 
                 if live_bridge and live_bridge.is_active:
+                    if vad_result.is_speech:
+                        cand_speech_bytes_in_round += len(pcm_bytes)
                     # Stream raw 16kHz audio frame to both Gemini 3.8 Live and real-time transcription
                     await live_bridge.send_audio_frame(pcm_bytes)
                     if realtime_stt:
                         realtime_stt.send_audio(pcm_bytes)
 
-                    # When candidate pauses for trailing silence, signal audio_stream_end so Gemini Live knows candidate finished
+                    # When candidate pauses for trailing silence, finalize live caption & signal audio_stream_end
                     if vad_result.speech_finalized:
-                        vad.reset()
-                        logger.info("[VAD] Local VAD detected trailing silence; signaling audio_stream_end to Gemini Live")
+                        raw_audio = vad.get_and_reset_buffer()
+                        dur_ms = int((len(raw_audio) / 32000) * 1000) if raw_audio else None
+                        logger.info("[VAD] Local VAD detected trailing silence; flushing live transcript & signaling audio_stream_end")
+                        if realtime_stt:
+                            rt_text = await realtime_stt.finalize_turn(timeout_s=0.3)
+                            if rt_text.strip():
+                                await emit_candidate_final(active_interviewer_turn_index + 1, rt_text, duration_ms=dur_ms)
                         await live_bridge.send_audio_stream_end()
                 else:
                     if realtime_stt:
@@ -683,6 +764,14 @@ async def interview_voice_gateway(
                     client_transcript = payload.get("transcript")
                     logger.info("Client event 'speech_stopped' received (client transcript: %d chars)", len(str(client_transcript or "")))
                     if live_bridge and live_bridge.is_active:
+                        raw_audio = vad.force_finalize()
+                        dur_ms = int((len(raw_audio) / 32000) * 1000) if raw_audio else None
+                        rt_text = ""
+                        if realtime_stt:
+                            rt_text = await realtime_stt.finalize_turn(timeout_s=0.3)
+                        fallback_text = rt_text.strip() or (str(client_transcript).strip() if client_transcript else "")
+                        if fallback_text:
+                            await emit_candidate_final(active_interviewer_turn_index + 1, fallback_text, duration_ms=dur_ms)
                         await live_bridge.send_audio_stream_end()
                     else:
                         raw_audio = vad.force_finalize()

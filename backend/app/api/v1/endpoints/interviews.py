@@ -1,7 +1,6 @@
 """Interview lifecycle, turn execution, and session planning endpoints."""
 
 
-import asyncio
 import json
 import logging
 import re
@@ -219,36 +218,43 @@ async def create_interview(
 
     # 4. Generate deterministic blueprint
     blueprint = await generate_interview_blueprint(interview, db)
-    await db.commit()
 
-    # 5. Prewarm Turn 0 greeting audio in background (without transitioning state out of CREATED)
-    settings = get_settings()
-    if settings.environment != "testing":
-        try:
-            from app.services.speech_service import TTSService
-            from app.services.turn_generator import TurnGenerator
-
-            greeting_text = TurnGenerator.generate_warmup_greeting(
-                candidate_name=current_user.full_name,
-                target_seniority=payload.target_seniority,
-                primary_discipline=profile.primary_discipline or "BACKEND",
-                top_skills=profile.verified_skills or [],
-                company_name=payload.target_company,
-                interviewer_name="Alex",
-            )
-            for v_name in ("Alex", "Puck", "Maya", "Aoede"):
-                asyncio.create_task(TTSService.prewarm(greeting_text, v_name))
-            logger.info("Prewarming Turn 0 audio for interview %s (%d chars)", interview.id, len(greeting_text))
-        except Exception as prewarm_err:
-            logger.warning("Could not prewarm Turn 0 TTS audio: %s", prewarm_err)
-
-    # Eagerly load topics with selectinload to avoid lazy-loading MissingGreenlet
+    # Eagerly load topics and latest resume for unified pre-interview Gemini 3.5 Flash calibration
     stmt_bp = (
         select(InterviewBlueprint)
         .options(selectinload(InterviewBlueprint.topics))
         .where(InterviewBlueprint.id == blueprint.id)
     )
     loaded_bp = (await db.execute(stmt_bp)).scalar_one()
+
+    from app.models.resume import Resume
+    from app.services.session_calibrator import calibrate_session_with_gemini
+
+    stmt_latest_resume = (
+        select(Resume)
+        .options(selectinload(Resume.claims))
+        .where(Resume.candidate_profile_id == profile.id)
+        .order_by(Resume.created_at.desc())
+    )
+    latest_resume = (await db.execute(stmt_latest_resume)).scalars().first()
+    calibration = await calibrate_session_with_gemini(
+        role_name=role.name,
+        target_seniority=payload.target_seniority,
+        preferred_language=payload.preferred_language,
+        company_persona=payload.company_persona,
+        target_company=payload.target_company,
+        duration_minutes=payload.duration_minutes,
+        mode=payload.mode,
+        jd_text=payload.jd_text,
+        resume_text=latest_resume.raw_extracted_text if latest_resume else None,
+        resume_claims=[c.claim_text for c in (latest_resume.claims if latest_resume else [])],
+        topic_names=[t.topic_name for t in loaded_bp.topics],
+    )
+    interview.session_policy = {
+        **(interview.session_policy or {}),
+        "ai_calibration": calibration,
+    }
+    await db.commit()
 
     topic_reads: list[BlueprintTopicRead] = [
         BlueprintTopicRead(

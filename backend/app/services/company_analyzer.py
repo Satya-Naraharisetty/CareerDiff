@@ -5,13 +5,9 @@ culture, and architectural focus into one of 4 interview personas:
 STANDARD, BIG_TECH, SCALE_UP, or FINTECH.
 """
 
-import json
 import logging
 import re
 from typing import Any, Literal
-
-from app.core.config import get_settings
-from app.core.llm import make_genai_client
 
 logger = logging.getLogger("CareerDiff.company_analyzer")
 
@@ -493,7 +489,7 @@ async def classify_company_persona(
     company_name: str,
     jd_text: str | None = None,
 ) -> dict[str, Any]:
-    """Classify company into BIG_TECH, SCALE_UP, FINTECH, or STANDARD with full architectural reasoning."""
+    """Classify company into BIG_TECH, SCALE_UP, FINTECH, or STANDARD deterministically."""
     if not company_name or not company_name.strip():
         return heuristic_company_classification("Unknown Enterprise", jd_text)
 
@@ -502,61 +498,5 @@ async def classify_company_persona(
     if catalog_match:
         return catalog_match
 
-    # 2. Use Gemini 3.8 Flash for intelligent classification of any company
-    settings = get_settings()
-    if settings.gemini_api_key:
-        try:
-
-            client = make_genai_client()
-            jd_snippet = jd_text[:2000] if jd_text else "None provided"
-            prompt = (
-                f"You are CareerDiff Corporate Engineering Archetype Classifier.\n\n"
-                f"Company Name: <company_name>{company_name}</company_name>\n"
-                f"Job Description Context: <jd_context>{jd_snippet}</jd_context>\n\n"
-                f"Task: Classify this company into exactly ONE of these four technical interview personas:\n"
-                f"- BIG_TECH: Hyperscale distributed systems, millions of QPS, CAP theorem, multi-region consensus (e.g. Google, Meta, AWS, Netflix).\n"
-                f"- SCALE_UP: High-velocity growth company, unicorn, rapid product delivery, idempotency, event queues, fast rollbacks (e.g. Stripe, Airbnb, Databricks, Vercel).\n"
-                f"- FINTECH: Banking, trading, or financial infrastructure with strict ACID transactions, double-entry audit ledgers, cryptographic signing, strict p99 SLAs (e.g. JPMorgan, Citadel, Coinbase, Plaid).\n"
-                f"- STANDARD: General enterprise software, consulting, mid-size SaaS, or balanced senior engineering.\n\n"
-                f"Output strictly valid JSON with this exact schema:\n"
-                f'{{"detected_persona": "BIG_TECH" | "SCALE_UP" | "FINTECH" | "STANDARD", '
-                f'"scale_tier": "string", '
-                f'"rationale": "1-2 sentence engineering reason why this persona applies", '
-                f'"architectural_focus": ["Topic 1", "Topic 2", "Topic 3"]}}'
-            )
-
-            response = await client.aio.models.generate_content(
-                model=settings.gemini_turn_model,
-                contents=prompt,
-            )
-            if response and response.text:
-                text = response.text.strip()
-                if "```" in text:
-                    m = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", text)
-                    if m:
-                        text = m.group(1).strip()
-                data = json.loads(text)
-                detected = str(data.get("detected_persona", "STANDARD")).upper()
-                if detected not in {"BIG_TECH", "SCALE_UP", "FINTECH", "STANDARD"}:
-                    detected = "STANDARD"
-
-                focus = data.get("architectural_focus")
-                focus_list = [str(item) for item in focus[:4]] if isinstance(focus, list) else []
-
-                return {
-                    "company_name": company_name.strip(),
-                    "detected_persona": detected,
-                    "scale_tier": str(data.get("scale_tier", "Specialized Technology Enterprise")),
-                    "rationale": str(
-                        data.get("rationale", f"Calibrated for {company_name} engineering scope.")
-                    ),
-                    "architectural_focus": focus_list,
-                    "confidence": 0.90,
-                }
-        except Exception as exc:
-            logger.warning(
-                "Gemini company classification failed (%s); using heuristic fallback", exc
-            )
-
-    # 3. Fallback heuristic
+    # 2. Deterministic keyword heuristic (Gemini analysis runs once at session initialization)
     return heuristic_company_classification(company_name, jd_text)
