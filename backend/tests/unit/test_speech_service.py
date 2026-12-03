@@ -141,3 +141,30 @@ async def test_stt_gemini_silence_tokens_handling(monkeypatch: pytest.MonkeyPatc
     audio_bytes = b"\x01\x00" * 16000
     res = await STTService.transcribe_final(audio_bytes, allow_mock_fallback=False)
     assert res == ""
+
+
+@pytest.mark.asyncio
+async def test_realtime_transcription_session_turn_lifecycle() -> None:
+    """Verify RealtimeTranscriptionSession accumulates segments, sends audio, and resets cleanly."""
+    from app.services.speech_service import RealtimeTranscriptionSession
+
+    received: list[tuple[str, bool, int]] = []
+
+    async def on_transcript(text: str, is_final: bool, gen: int) -> None:
+        received.append((text, is_final, gen))
+
+    session = RealtimeTranscriptionSession(on_transcript=on_transcript)
+    assert session.current_text == ""
+    assert session.turn_generation == 0
+
+    session._committed_segments.append("First part.")
+    session._current_interim = "second part"
+    assert session.current_text == "First part. second part"
+
+    session.send_audio(b"\x01\x00" * 800)
+    finalized = await session.finalize_turn(timeout_s=0.05)
+    assert finalized == "First part. second part"
+    assert session.current_text == ""
+    assert session.turn_generation == 1
+    assert session._audio_queue.empty()
+    await session.close()

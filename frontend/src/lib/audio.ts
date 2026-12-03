@@ -324,6 +324,8 @@ export class PcmRecorder {
   private mediaStream: MediaStream | null = null;
   private audioCtx: AudioContext | null = null;
   private workletNode: AudioWorkletNode | null = null;
+  private scriptNode: ScriptProcessorNode | null = null;
+  private silentGainNode: GainNode | null = null;
   private sourceNode: MediaStreamAudioSourceNode | null = null;
   private onDataChunk: ((pcm16: ArrayBuffer) => void) | null = null;
   private onVolumeChange: ((level: number) => void) | null = null;
@@ -389,57 +391,75 @@ export class PcmRecorder {
 
     this.sourceNode = this.audioCtx.createMediaStreamSource(stream);
 
-    // Modern AudioWorkletNode: runs in audio thread without ScriptProcessorNode deprecation
-    // and without connecting to destination (prevents loopback AEC mic silencing)
+    // Zero-gain sink keeps Chrome's audio rendering graph active without loopback sound
+    this.silentGainNode = this.audioCtx.createGain();
+    this.silentGainNode.gain.value = 0;
+    this.silentGainNode.connect(this.audioCtx.destination);
+
+    const frameSizeSamples = 800;
+    const chunkAccumulator = new Int16Array(frameSizeSamples);
+    let chunkAccumulatorCount = 0;
+
+    const processSamples = (inputBuffer: Float32Array) => {
+      if (!inputBuffer || inputBuffer.length === 0) return;
+
+      let sum = 0;
+      for (let i = 0; i < inputBuffer.length; i++) {
+        sum += inputBuffer[i] * inputBuffer[i];
+      }
+      const rms = Math.sqrt(sum / inputBuffer.length);
+      const normalizedLevel = Math.min(1, rms * 15);
+      if (this.onVolumeChange) {
+        this.onVolumeChange(normalizedLevel);
+      }
+
+      const pcm16 = this.downsampleToPcm16(inputBuffer, sampleRate, 16000);
+      if (pcm16.byteLength > 0) {
+        const int16Samples = new Int16Array(pcm16);
+        for (let i = 0; i < int16Samples.length; i++) {
+          chunkAccumulator[chunkAccumulatorCount++] = int16Samples[i];
+          if (chunkAccumulatorCount === frameSizeSamples) {
+            if (this.onDataChunk) {
+              this.onDataChunk(chunkAccumulator.slice().buffer);
+            }
+            chunkAccumulatorCount = 0;
+          }
+        }
+      }
+    };
+
+    const track = stream.getAudioTracks()[0];
+    console.info('[PcmRecorder] Active mic:', track?.label || 'unknown', '| ctxState:', this.audioCtx.state, '| sampleRate:', sampleRate);
+
+    let workletAttached = false;
     if (this.audioCtx.audioWorklet) {
       const blob = new Blob([pcmWorkletCode], { type: 'application/javascript' });
       const workletUrl = URL.createObjectURL(blob);
       try {
         await this.audioCtx.audioWorklet.addModule(workletUrl);
         const workletNode = new AudioWorkletNode(this.audioCtx, 'pcm-capture-processor');
-        // Accumulate 16kHz samples into standard 50ms (800 samples = 1600 bytes) frames
-        const frameSizeSamples = 800;
-        const chunkAccumulator = new Int16Array(frameSizeSamples);
-        let chunkAccumulatorCount = 0;
-
         workletNode.port.onmessage = (e: MessageEvent<Float32Array>) => {
-          const inputBuffer = e.data;
-          if (!inputBuffer || inputBuffer.length === 0) return;
-
-          // 1. Calculate RMS volume level for UI visualizer
-          let sum = 0;
-          for (let i = 0; i < inputBuffer.length; i++) {
-            sum += inputBuffer[i] * inputBuffer[i];
-          }
-          const rms = Math.sqrt(sum / inputBuffer.length);
-          const normalizedLevel = Math.min(1, rms * 15);
-          if (this.onVolumeChange) {
-            this.onVolumeChange(normalizedLevel);
-          }
-
-          // 2. Resample to 16kHz and accumulate into standard 50ms (1600-byte) frames
-          const pcm16 = this.downsampleToPcm16(inputBuffer, sampleRate, 16000);
-          if (pcm16.byteLength > 0) {
-            const int16Samples = new Int16Array(pcm16);
-            for (let i = 0; i < int16Samples.length; i++) {
-              chunkAccumulator[chunkAccumulatorCount++] = int16Samples[i];
-              if (chunkAccumulatorCount === frameSizeSamples) {
-                if (this.onDataChunk) {
-                  this.onDataChunk(chunkAccumulator.slice().buffer);
-                }
-                chunkAccumulatorCount = 0;
-              }
-            }
-          }
+          processSamples(e.data);
         };
-
         this.sourceNode.connect(workletNode);
+        workletNode.connect(this.silentGainNode);
         this.workletNode = workletNode;
+        workletAttached = true;
       } catch (workletErr) {
-        console.warn('AudioWorklet module init notice:', workletErr);
+        console.warn('AudioWorklet module init notice (falling back to ScriptProcessor):', workletErr);
       } finally {
         URL.revokeObjectURL(workletUrl);
       }
+    }
+
+    if (!workletAttached) {
+      const scriptNode = this.audioCtx.createScriptProcessor(4096, 1, 1);
+      scriptNode.onaudioprocess = (event: AudioProcessingEvent) => {
+        processSamples(event.inputBuffer.getChannelData(0));
+      };
+      this.sourceNode.connect(scriptNode);
+      scriptNode.connect(this.silentGainNode);
+      this.scriptNode = scriptNode;
     }
   }
 
@@ -491,6 +511,14 @@ export class PcmRecorder {
     if (this.workletNode) {
       this.workletNode.disconnect();
       this.workletNode = null;
+    }
+    if (this.scriptNode) {
+      this.scriptNode.disconnect();
+      this.scriptNode = null;
+    }
+    if (this.silentGainNode) {
+      this.silentGainNode.disconnect();
+      this.silentGainNode = null;
     }
     if (this.sourceNode) {
       this.sourceNode.disconnect();

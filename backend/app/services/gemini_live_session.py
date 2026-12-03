@@ -53,7 +53,11 @@ VOICE_FALLBACK_MAP: dict[str, str] = {
 }
 
 
-def build_live_system_instruction(interview: Interview, voice_name: str = "Puck") -> str:
+def build_live_system_instruction(
+    interview: Interview,
+    voice_name: str = "Puck",
+    opening_question: str | None = None,
+) -> str:
     """Build detailed interviewer system prompt based on candidate resume, blueprint, and voice persona."""
     seniority = getattr(interview, "target_seniority", None) or "SENIOR"
 
@@ -135,14 +139,26 @@ def build_live_system_instruction(interview: Interview, voice_name: str = "Puck"
         f"7. Professional & Encouraging Rigor: Maintain high technical standards for a {seniority} role at {company}, "
         f"while being respectful, curious, and collaborative.\n"
         f"8. Never reveal solutions or evaluate yourself; continuously challenge the candidate to justify their technical decisions."
+        + (
+            f"\n\nOpening Question Already Delivered to Candidate (Turn 0):\n\"{opening_question}\"\n"
+            f"The candidate's first spoken response answers this Turn 0 question. Acknowledge their answer naturally and ask the next follow-up question."
+            if opening_question
+            else ""
+        )
     )
 
 
 class GeminiLiveBridge:
     """Bidirectional streaming bridge connecting CareerDiff voice gateway to Gemini Live API."""
 
-    def __init__(self, interview: Interview, voice_name: str | None = None) -> None:
+    def __init__(
+        self,
+        interview: Interview,
+        voice_name: str | None = None,
+        opening_question: str | None = None,
+    ) -> None:
         self.interview = interview
+        self.opening_question = opening_question
         self.settings = get_settings()
         self._session: Any = None
         self._active = False
@@ -175,13 +191,17 @@ class GeminiLiveBridge:
             http_options=types.HttpOptions(api_version="v1alpha"),
         )
 
-        system_instruction = build_live_system_instruction(self.interview, voice_name=self.voice_name)
+        system_instruction = build_live_system_instruction(
+            self.interview,
+            voice_name=self.voice_name,
+            opening_question=self.opening_question,
+        )
 
-        # Attempt gemini-3.8-live-extended-thinking first, with fallback to gemini-3.8-live
+        # Prioritize configured live model (gemini-3.8-live) with fallback
         model_candidates = [
             self.settings.gemini_live_model,
-            "gemini-3.8-live-extended-thinking",
             "gemini-3.8-live",
+            "gemini-3.8-live-extended-thinking",
         ]
         # Deduplicate while preserving order
         unique_models = list(dict.fromkeys(model_candidates))
@@ -199,6 +219,9 @@ class GeminiLiveBridge:
                 "system_instruction": types.Content(parts=[types.Part(text=system_instruction)]),
                 "input_audio_transcription": types.AudioTranscriptionConfig(),
                 "output_audio_transcription": types.AudioTranscriptionConfig(),
+                "realtime_input_config": types.RealtimeInputConfig(
+                    interim_transcript_timestamp_enabled=True
+                ),
             }
             if is_extended_thinking:
                 config_args["thinking_config"] = types.ThinkingConfig(
@@ -222,75 +245,81 @@ class GeminiLiveBridge:
             raise RuntimeError("Unable to connect to any Gemini Live model")
 
         try:
-            async for response in connected_session.receive():
-                if not self._active:
+            while self._active:
+                received_any = False
+                async for response in connected_session.receive():
+                    received_any = True
+                    if not self._active:
+                        break
+
+                    server_content = response.server_content
+                    if not server_content:
+                        continue
+
+                    # 1. Native Interruption / Barge-In
+                    if getattr(server_content, "interrupted", False):
+                        logger.info("Gemini Live: Native barge-in detected (interviewer interrupted)")
+                        self._output_transcript_buffer.clear()
+                        yield GeminiLiveEvent(event_type="interrupted")
+                        continue
+
+                    # 2. Live Candidate Speech Transcription (Input Audio Transcription)
+                    interim = getattr(server_content, "interim_input_transcription", None)
+                    if interim and getattr(interim, "text", None):
+                        interim_text = interim.text
+                        full_interim = "".join(self._input_transcript_buffer) + interim_text
+                        logger.debug("[GEMINI LIVE] Candidate interim transcript (%d chars)", len(full_interim))
+                        yield GeminiLiveEvent(
+                            event_type="input_transcript",
+                            text=full_interim,
+                        )
+
+                    final_in = getattr(server_content, "input_transcription", None)
+                    if final_in and getattr(final_in, "text", None):
+                        input_text = final_in.text
+                        self._input_transcript_buffer.append(input_text)
+                        full_in = "".join(self._input_transcript_buffer)
+                        logger.info("[GEMINI LIVE] Candidate finalized transcript (%d chars)", len(full_in))
+                        yield GeminiLiveEvent(
+                            event_type="input_transcript",
+                            text=full_in,
+                        )
+
+                    # 3. Live Interviewer Audio & Transcription Output
+                    if server_content.output_transcription and server_content.output_transcription.text:
+                        out_text = server_content.output_transcription.text
+                        self._output_transcript_buffer.append(out_text)
+                        logger.info("Gemini Live [Interviewer Speaking]: %s", out_text)
+                        yield GeminiLiveEvent(
+                            event_type="output_transcript",
+                            text="".join(self._output_transcript_buffer),
+                        )
+
+                    if server_content.model_turn and server_content.model_turn.parts:
+                        for part in server_content.model_turn.parts:
+                            if part.inline_data and part.inline_data.data:
+                                yield GeminiLiveEvent(
+                                    event_type="audio_chunk",
+                                    audio_bytes=part.inline_data.data,
+                                )
+
+                    # 4. Turn Completion & Extended Thinking Lifecycle Check
+                    status_str = str(getattr(response, "interaction_status", "") or getattr(server_content, "interaction_status", "")).upper()
+                    is_turn_complete = getattr(server_content, "turn_complete", False)
+                    is_idle = "IDLE" in status_str or not status_str or not is_extended_thinking
+
+                    if is_turn_complete and is_idle:
+                        full_output = "".join(self._output_transcript_buffer).strip()
+                        logger.info("Gemini Live: Turn completed (%d chars, status: %s)", len(full_output), status_str or "IDLE")
+                        self._input_transcript_buffer.clear()
+                        self._output_transcript_buffer.clear()
+                        yield GeminiLiveEvent(
+                            event_type="turn_complete",
+                            text=full_output,
+                        )
+
+                if not received_any:
                     break
-
-                server_content = response.server_content
-                if not server_content:
-                    continue
-
-                # 1. Native Interruption / Barge-In
-                if getattr(server_content, "interrupted", False):
-                    logger.info("Gemini Live: Native barge-in detected (interviewer interrupted)")
-                    self._output_transcript_buffer.clear()
-                    yield GeminiLiveEvent(event_type="interrupted")
-                    continue
-
-                # 2. Live Candidate Speech Transcription (Input Audio Transcription)
-                interim = getattr(server_content, "interim_input_transcription", None)
-                if interim and getattr(interim, "text", None):
-                    interim_text = interim.text
-                    full_interim = "".join(self._input_transcript_buffer) + interim_text
-                    logger.debug("[GEMINI LIVE] Candidate interim transcript (%d chars)", len(full_interim))
-                    yield GeminiLiveEvent(
-                        event_type="input_transcript",
-                        text=full_interim,
-                    )
-
-                final_in = getattr(server_content, "input_transcription", None)
-                if final_in and getattr(final_in, "text", None):
-                    input_text = final_in.text
-                    self._input_transcript_buffer.append(input_text)
-                    full_in = "".join(self._input_transcript_buffer)
-                    logger.info("[GEMINI LIVE] Candidate finalized transcript (%d chars)", len(full_in))
-                    yield GeminiLiveEvent(
-                        event_type="input_transcript",
-                        text=full_in,
-                    )
-
-                # 3. Live Interviewer Audio & Transcription Output
-                if server_content.output_transcription and server_content.output_transcription.text:
-                    out_text = server_content.output_transcription.text
-                    self._output_transcript_buffer.append(out_text)
-                    logger.info("Gemini Live [Interviewer Speaking]: %s", out_text)
-                    yield GeminiLiveEvent(
-                        event_type="output_transcript",
-                        text="".join(self._output_transcript_buffer),
-                    )
-
-                if server_content.model_turn and server_content.model_turn.parts:
-                    for part in server_content.model_turn.parts:
-                        if part.inline_data and part.inline_data.data:
-                            yield GeminiLiveEvent(
-                                event_type="audio_chunk",
-                                audio_bytes=part.inline_data.data,
-                            )
-
-                # 4. Turn Completion & Extended Thinking Lifecycle Check
-                status_str = str(getattr(response, "interaction_status", "") or getattr(server_content, "interaction_status", "")).upper()
-                is_turn_complete = getattr(server_content, "turn_complete", False)
-                is_idle = "IDLE" in status_str or not status_str or not is_extended_thinking
-
-                if is_turn_complete and is_idle:
-                    full_output = "".join(self._output_transcript_buffer).strip()
-                    logger.info("Gemini Live: Turn completed (%d chars, status: %s)", len(full_output), status_str or "IDLE")
-                    self._input_transcript_buffer.clear()
-                    self._output_transcript_buffer.clear()
-                    yield GeminiLiveEvent(
-                        event_type="turn_complete",
-                        text=full_output,
-                    )
 
         except asyncio.CancelledError:
             pass

@@ -60,7 +60,7 @@ interface InterviewStoreState {
   sendTypedAnswer: (text: string, codeSnippet?: string) => Promise<void>;
   initVoiceSession: () => Promise<void>;
   startVoiceRecording: () => Promise<void>;
-  stopVoiceRecording: () => void;
+  stopVoiceRecording: (notifyServer?: boolean) => void;
   bargeIn: () => void;
   disconnectVoiceSession: () => void;
   concludeSession: () => Promise<string | null>;
@@ -79,7 +79,24 @@ let connectGeneration = 0;
 let reconnectAttempts = 0;
 let reconnectTimer: number | null = null;
 let audioDoneTimer: number | null = null;
+let browserSpeechUnavailable = false;
+let browserPartialText = '';
+let serverPartialText = '';
+let isStartingRecording = false;
 const MAX_RECONNECT_ATTEMPTS = 3;
+
+function mergeLivePartials(browserText: string, serverText: string): string {
+  const b = browserText.trim();
+  const s = serverText.trim();
+  if (!b) return s;
+  if (!s) return b;
+  const bWords = b.split(/\s+/).length;
+  const sWords = s.split(/\s+/).length;
+  if (sWords >= bWords || (sWords >= bWords - 1 && s.length >= b.length)) {
+    return s;
+  }
+  return b;
+}
 
 export const useInterviewStore = create<InterviewStoreState>((set, get) => ({
   interviewId: typeof localStorage !== 'undefined' ? localStorage.getItem(ACTIVE_INTERVIEW_ID_KEY) : null,
@@ -325,6 +342,12 @@ export const useInterviewStore = create<InterviewStoreState>((set, get) => ({
       ws.onopen = () => {
         reconnectAttempts = 0;
         set({ wsStatus: 'connected', error: null });
+        if (!BrowserSpeechRecognizer.isSupported() || browserSpeechUnavailable) {
+          if (!localWhisper) {
+            localWhisper = new LocalWhisperRecognizer();
+          }
+          localWhisper.preload();
+        }
       };
 
       ws.onmessage = (event) => {
@@ -389,10 +412,14 @@ export const useInterviewStore = create<InterviewStoreState>((set, get) => ({
                 break;
               case 'transcript_partial':
                 if (msg.text && msg.text.trim()) {
-                  set({ partialTranscript: msg.text.trim() });
+                  serverPartialText = msg.text.trim();
+                  set({ partialTranscript: mergeLivePartials(browserPartialText, serverPartialText) });
                 }
                 break;
               case 'transcript_final':
+                isStartingRecording = false;
+                browserPartialText = '';
+                serverPartialText = '';
                 if (speechRecognizer) {
                   speechRecognizer.stop();
                 }
@@ -442,15 +469,18 @@ export const useInterviewStore = create<InterviewStoreState>((set, get) => ({
                   };
                 });
                 break;
-              case 'interviewer_speaking':
+              case 'interviewer_speaking': {
                 if (audioDoneTimer) {
                   clearTimeout(audioDoneTimer);
                   audioDoneTimer = null;
                 }
                 if (get().isRecording) {
-                  get().stopVoiceRecording();
+                  get().stopVoiceRecording(false);
                 }
-                if (pcmPlayer) {
+                const isNewTurn = !get().turns.some(
+                  (t) => t.turn_index === msg.turn_index && t.speaker === 'INTERVIEWER'
+                );
+                if (pcmPlayer && isNewTurn) {
                   const estDurationSec = msg.duration_ms
                     ? msg.duration_ms / 1000
                     : Math.max(1.5, (msg.question_text || '').split(/\s+/).length / 2.5);
@@ -467,7 +497,7 @@ export const useInterviewStore = create<InterviewStoreState>((set, get) => ({
                       transcript: msg.question_text,
                       action_taken: (msg.action as EngineAction) || updatedTurns[existingIdx].action_taken,
                     };
-                    return { isInterviewerSpeaking: true, interviewerSpeechProgress: 0.0, turns: updatedTurns };
+                    return { isInterviewerSpeaking: true, turns: updatedTurns };
                   }
                   return {
                     isInterviewerSpeaking: true,
@@ -485,6 +515,7 @@ export const useInterviewStore = create<InterviewStoreState>((set, get) => ({
                   };
                 });
                 break;
+              }
               case 'interviewer_interrupted':
                 if (audioDoneTimer) {
                   clearTimeout(audioDoneTimer);
@@ -546,7 +577,10 @@ export const useInterviewStore = create<InterviewStoreState>((set, get) => ({
   },
 
   startVoiceRecording: async () => {
-    if (get().isRecording) return;
+    if (get().isRecording || isStartingRecording) return;
+    isStartingRecording = true;
+    browserPartialText = '';
+    serverPartialText = '';
 
     // If interviewer is speaking, cut off playback immediately
     if (get().isInterviewerSpeaking) {
@@ -565,14 +599,29 @@ export const useInterviewStore = create<InterviewStoreState>((set, get) => ({
       }
     }
 
+    set({ isRecording: true, partialTranscript: '', error: null });
+
+    const startLocalWhisperFallback = () => {
+      if (!localWhisper) {
+        localWhisper = new LocalWhisperRecognizer();
+      }
+      if (!localWhisper.isActive()) {
+        localWhisper.start((liveText) => {
+          if (!get().isMicMuted && liveText.trim()) {
+            browserPartialText = liveText.trim();
+            set({ partialTranscript: mergeLivePartials(browserPartialText, serverPartialText) });
+          }
+        });
+      }
+    };
+
     try {
+      const canUseBrowserSpeech = BrowserSpeechRecognizer.isSupported() && !browserSpeechUnavailable;
+
       // 1. Start browser-native speech recognition FIRST — gets first claim on the mic.
-      //    Chrome's Web Speech pipeline must register before ScriptProcessorNode takes the track,
+      //    Chrome's Web Speech pipeline must register before AudioContext takes the track,
       //    otherwise it fires onend immediately without producing any results.
-      if (!BrowserSpeechRecognizer.isSupported()) {
-        // Audio still streams to the server; only the in-browser live caption is unavailable.
-        set({ notice: 'Live captions are not supported in this browser (use Chrome or Edge). Your voice is still sent to the interviewer.' });
-      } else {
+      if (canUseBrowserSpeech) {
         if (!speechRecognizer) {
           speechRecognizer = new BrowserSpeechRecognizer();
         }
@@ -580,7 +629,8 @@ export const useInterviewStore = create<InterviewStoreState>((set, get) => ({
         speechRecognizer.start(
           (liveTranscript) => {
             if (!get().isMicMuted) {
-              set({ partialTranscript: liveTranscript });
+              browserPartialText = liveTranscript;
+              set({ partialTranscript: mergeLivePartials(browserPartialText, serverPartialText) });
             }
           },
           undefined,
@@ -596,36 +646,34 @@ export const useInterviewStore = create<InterviewStoreState>((set, get) => ({
               set({ error: errorMsg });
             }
           },
-          () => get().isMicMuted
+          () => get().isMicMuted,
+          (reason) => {
+            console.warn(`[SpeechRecognition] Switching to live server + Whisper fallback (${reason})`);
+            browserSpeechUnavailable = true;
+            if (get().isRecording) {
+              startLocalWhisperFallback();
+            }
+          }
         );
+
+        // Give Chrome's Web Speech session a brief moment to claim the track before AudioContext starts
+        await new Promise<void>((resolve) => setTimeout(resolve, 150));
+      } else {
+        startLocalWhisperFallback();
       }
 
-      // 2. THEN start PCM Recorder for raw audio streaming to backend (slight delay so Chrome
-      //    registers the speech recognition session before the AudioContext node starts).
+      // 2. Start PCM Recorder for raw 16kHz audio streaming to backend (Gemini Live STT) & local Whisper
       let micCaptureOk = true;
-      await new Promise<void>((resolve) => setTimeout(resolve, 150));
       try {
         if (!pcmRecorder) {
           pcmRecorder = new PcmRecorder();
         }
 
-        const useLocalWhisper = !BrowserSpeechRecognizer.isSupported();
-        if (useLocalWhisper) {
-          if (!localWhisper) {
-            localWhisper = new LocalWhisperRecognizer();
-          }
-          localWhisper.start((liveText) => {
-            if (!get().isMicMuted && liveText.trim()) {
-              set({ partialTranscript: liveText.trim() });
-            }
-          });
-        }
-
         await pcmRecorder.start(
           (chunk) => {
             if (!get().isMicMuted) {
-              if (useLocalWhisper) {
-                localWhisper?.pushPcm16(chunk);
+              if (localWhisper?.isActive()) {
+                localWhisper.pushPcm16(chunk);
               }
               if (activeWs && activeWs.readyState === WebSocket.OPEN) {
                 activeWs.send(chunk);
@@ -644,19 +692,22 @@ export const useInterviewStore = create<InterviewStoreState>((set, get) => ({
         micCaptureOk = false;
       }
 
+      if (!micCaptureOk && !canUseBrowserSpeech) {
+        throw new Error('Microphone access denied');
+      }
       if (!micCaptureOk) {
-        // Speech recognition is still running for captions; just warn about backend stream
         console.warn('PcmRecorder unavailable — live captions only, no backend audio stream.');
       }
-
-      set({ isRecording: true, partialTranscript: '', error: null });
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Microphone access denied';
       set({ isRecording: false, error: message });
+    } finally {
+      isStartingRecording = false;
     }
   },
 
-  stopVoiceRecording: () => {
+  stopVoiceRecording: (notifyServer = true) => {
+    isStartingRecording = false;
     if (pcmRecorder) {
       pcmRecorder.stop();
     }
@@ -675,14 +726,13 @@ export const useInterviewStore = create<InterviewStoreState>((set, get) => ({
       }
     }
 
-    const currentPartial = get().partialTranscript?.trim();
-    // Choose the most complete transcript between browser-recognized and backend partial
-    let trimmed: string | undefined = undefined;
-    if (spokenTranscript && currentPartial) {
-      trimmed = spokenTranscript.length >= currentPartial.length ? spokenTranscript : currentPartial;
-    } else {
-      trimmed = spokenTranscript || currentPartial || undefined;
-    }
+    const mergedPartial = mergeLivePartials(
+      spokenTranscript || browserPartialText,
+      serverPartialText || get().partialTranscript || ''
+    );
+    const trimmed = mergedPartial.trim() || undefined;
+    browserPartialText = '';
+    serverPartialText = '';
 
     if (trimmed) {
       // Optimistically show candidate turn in chat so spoken text never vanishes from screen
@@ -741,7 +791,7 @@ export const useInterviewStore = create<InterviewStoreState>((set, get) => ({
       set({ isRecording: false, audioLevel: 0, partialTranscript: '' });
     }
 
-    if (activeWs && activeWs.readyState === WebSocket.OPEN) {
+    if (notifyServer && activeWs && activeWs.readyState === WebSocket.OPEN) {
       activeWs.send(
         JSON.stringify({
           type: 'speech_stopped',
@@ -749,7 +799,7 @@ export const useInterviewStore = create<InterviewStoreState>((set, get) => ({
           client_timestamp_ms: Date.now(),
         })
       );
-    } else if (trimmed) {
+    } else if (notifyServer && trimmed) {
       // Zero-Loss Fallback: If WebSocket dropped or is disconnected, commit candidate turn via REST
       get().submitTextTurn(trimmed).catch((err) => {
         console.warn('Fallback turn submission failed:', err);
@@ -787,6 +837,9 @@ export const useInterviewStore = create<InterviewStoreState>((set, get) => ({
 
   disconnectVoiceSession: () => {
     intentionalClose = true;
+    isStartingRecording = false;
+    browserPartialText = '';
+    serverPartialText = '';
     connectGeneration += 1;
     if (audioDoneTimer) {
       clearTimeout(audioDoneTimer);
@@ -845,6 +898,10 @@ export const useInterviewStore = create<InterviewStoreState>((set, get) => ({
   },
 
   reset: () => {
+    browserSpeechUnavailable = false;
+    browserPartialText = '';
+    serverPartialText = '';
+    isStartingRecording = false;
     try {
       if (typeof localStorage !== 'undefined') {
         localStorage.removeItem(ACTIVE_INTERVIEW_ID_KEY);

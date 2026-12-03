@@ -22,7 +22,9 @@ export class BrowserSpeechRecognizer {
   private onFinalCallback: ((text: string) => void) | null = null;
   private onSilenceCallback: (() => void) | null = null;
   private onErrorCallback: ((errorMsg: string) => void) | null = null;
+  private onUnavailableCallback: ((reason: string) => void) | null = null;
   private isMutedFn: (() => boolean) | null = null;
+  private networkErrorCount: number = 0;
 
   isActive(): boolean {
     return this.isListening;
@@ -88,6 +90,7 @@ export class BrowserSpeechRecognizer {
       }
 
       // Keep accumulated session text, replace confirmed/interim each result event
+      this.networkErrorCount = 0;
       if (allFinals) {
         this.confirmedPriorText = allFinals;
       }
@@ -114,8 +117,10 @@ export class BrowserSpeechRecognizer {
       console.warn('[SpeechRecognition] Error:', error);
       if (error === 'no-speech' || error === 'aborted') return;
       if (error === 'not-allowed') {
+        this.onUnavailableCallback?.('not-allowed');
         this.onErrorCallback?.('Microphone access blocked. Please allow microphone permissions in your browser address bar.');
       } else if (error === 'network' || error === 'service-not-allowed') {
+        this.networkErrorCount += 1;
         console.warn('[SpeechRecognition] Google speech recognition network/service temporary notice; scheduling reconnect.');
         this.clearRestartTimer();
         this.clearSilenceTimer();
@@ -123,6 +128,11 @@ export class BrowserSpeechRecognizer {
           this.recognition?.abort();
         } catch {}
         this.recognition = null;
+        if (error === 'service-not-allowed' || this.networkErrorCount >= 2) {
+          this.isListening = false;
+          this.onUnavailableCallback?.(error);
+          return;
+        }
         if (this.isListening) {
           this.restartTimer = window.setTimeout(() => {
             if (this.isListening) {
@@ -133,7 +143,7 @@ export class BrowserSpeechRecognizer {
                 console.warn('[SpeechRecognition] Reconnect notice:', retryErr);
               }
             }
-          }, 2000);
+          }, 1500);
         }
       } else if (error === 'audio-capture') {
         this.onErrorCallback?.('No microphone input detected. Please verify your microphone is plugged in.');
@@ -146,13 +156,20 @@ export class BrowserSpeechRecognizer {
       this.clearSilenceTimer();
       if (!this.isListening) return;
 
-      // Accumulate confirmed text before restarting
-      if (this.confirmedPriorText.trim()) {
-        this.sessionAccumulatedText = [this.sessionAccumulatedText, this.confirmedPriorText]
-          .filter(Boolean).join(' ').trim();
-        this.confirmedPriorText = '';
-        this.currentInterimTranscript = '';
+      // Accumulate both confirmed and trailing interim text before restarting so words are never lost
+      const segmentText = [this.confirmedPriorText, this.currentInterimTranscript]
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .join(' ')
+        .trim();
+      if (segmentText) {
+        this.sessionAccumulatedText = [this.sessionAccumulatedText, segmentText]
+          .filter(Boolean)
+          .join(' ')
+          .trim();
       }
+      this.confirmedPriorText = '';
+      this.currentInterimTranscript = '';
 
       // Seamlessly restart with safe backoff so Chrome audio hardware can cycle cleanly
       this.clearRestartTimer();
@@ -169,7 +186,7 @@ export class BrowserSpeechRecognizer {
           console.warn('[SpeechRecognition] Seamless restart error:', err);
           this.isListening = false;
         }
-      }, 350);
+      }, 250);
     };
 
     return rec;
@@ -180,7 +197,8 @@ export class BrowserSpeechRecognizer {
     onFinal?: (text: string) => void,
     onSilence?: () => void,
     onError?: (errorMsg: string) => void,
-    isMuted?: () => boolean
+    isMuted?: () => boolean,
+    onUnavailable?: (reason: string) => void
   ): boolean {
     const win = window as unknown as IWindowWithSpeech;
     const SpeechRecognitionClass = win.SpeechRecognition || win.webkitSpeechRecognition;
@@ -204,7 +222,9 @@ export class BrowserSpeechRecognizer {
     this.onFinalCallback = onFinal || null;
     this.onSilenceCallback = onSilence || null;
     this.onErrorCallback = onError || null;
+    this.onUnavailableCallback = onUnavailable || null;
     this.isMutedFn = isMuted || null;
+    this.networkErrorCount = 0;
     this.sessionAccumulatedText = '';
     this.confirmedPriorText = '';
     this.currentInterimTranscript = '';

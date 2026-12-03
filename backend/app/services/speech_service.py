@@ -2,7 +2,7 @@
 
 import asyncio
 import logging
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
 
 import httpx
 
@@ -115,13 +115,32 @@ class STTService:
                             model_exc,
                             stt_fallback_model,
                         )
-                        resp = await client.aio.models.generate_content(
-                            model=stt_fallback_model,
-                            contents=[
-                                types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav"),
-                                prompt,
-                            ],
-                        )
+                        try:
+                            resp = await client.aio.models.generate_content(
+                                model=stt_fallback_model,
+                                contents=[
+                                    types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav"),
+                                    prompt,
+                                ],
+                            )
+                        except Exception as fallback_exc:
+                            lite_model = "gemini-3.5-flash-lite"
+                            if stt_fallback_model != lite_model:
+                                logger.warning(
+                                    "Gemini audio transcription failed on %s (%s), falling back to %s",
+                                    stt_fallback_model,
+                                    fallback_exc,
+                                    lite_model,
+                                )
+                                resp = await client.aio.models.generate_content(
+                                    model=lite_model,
+                                    contents=[
+                                        types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav"),
+                                        prompt,
+                                    ],
+                                )
+                            else:
+                                raise
                     else:
                         raise
 
@@ -166,6 +185,221 @@ class STTService:
 
         return ""
 
+
+class RealtimeTranscriptionSession:
+    """Persistent real-time streaming STT bridge using Gemini Live transcription."""
+
+    MODEL_NAME: str = "gemini-3.5-transcribe-live"
+    MAX_QUEUE_FRAMES: int = 200  # ~10s of 50ms PCM frames
+
+    def __init__(
+        self,
+        on_transcript: Callable[[str, bool, int], Awaitable[None]],
+    ) -> None:
+        self._on_transcript = on_transcript
+        self._committed_segments: list[str] = []
+        self._current_interim: str = ""
+        self._active: bool = False
+        self._closed: bool = False
+        self._turn_generation: int = 0
+        self._runner_task: asyncio.Task[None] | None = None
+        self._audio_queue: asyncio.Queue[bytes | None] = asyncio.Queue(
+            maxsize=self.MAX_QUEUE_FRAMES
+        )
+        self._segment_done_event = asyncio.Event()
+        self._last_emitted_text: str = ""
+
+    @property
+    def is_active(self) -> bool:
+        """Return True when the streaming transcription session is connected and healthy."""
+        return self._active and not self._closed
+
+    @property
+    def turn_generation(self) -> int:
+        """Return the current candidate turn generation counter."""
+        return self._turn_generation
+
+    @property
+    def current_text(self) -> str:
+        """Return full accumulated transcript for the active candidate turn."""
+        parts = [seg for seg in self._committed_segments if seg]
+        interim = self._current_interim.strip()
+        if interim:
+            parts.append(interim)
+        return " ".join(parts).strip()
+
+    def start(self) -> None:
+        """Start the background streaming transcription session if not already running."""
+        if self._closed:
+            return
+        if self._runner_task is None or self._runner_task.done():
+            self._runner_task = asyncio.create_task(self._run_loop())
+
+    def send_audio(self, pcm16_bytes: bytes) -> None:
+        """Enqueue a 16kHz 16-bit PCM frame without blocking the WebSocket loop."""
+        if self._closed or not pcm16_bytes:
+            return
+        if self._audio_queue.full():
+            try:
+                self._audio_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+        try:
+            self._audio_queue.put_nowait(pcm16_bytes)
+        except asyncio.QueueFull:
+            pass
+
+    def reset_turn(self) -> None:
+        """Clear accumulated transcript state for the next candidate turn."""
+        self._turn_generation += 1
+        self._committed_segments.clear()
+        self._current_interim = ""
+        self._last_emitted_text = ""
+        self._segment_done_event.clear()
+        while not self._audio_queue.empty():
+            try:
+                self._audio_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+
+    async def finalize_turn(self, timeout_s: float = 0.45) -> str:
+        """Flush any trailing interim words, collect the turn transcript, and reset."""
+        if self._current_interim.strip() and self.is_active:
+            self._segment_done_event.clear()
+            try:
+                self._audio_queue.put_nowait(None)
+                await asyncio.wait_for(self._segment_done_event.wait(), timeout=timeout_s)
+            except (asyncio.QueueFull, TimeoutError):
+                pass
+        final_text = self.current_text
+        self.reset_turn()
+        return final_text
+
+    async def close(self) -> None:
+        """Terminate the streaming transcription session cleanly."""
+        self._closed = True
+        self._active = False
+        if self._runner_task and not self._runner_task.done():
+            self._runner_task.cancel()
+            try:
+                await self._runner_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+        self._runner_task = None
+
+    async def _run_loop(self) -> None:
+        settings = get_settings()
+        if not settings.gemini_api_key or settings.environment == "testing":
+            return
+
+        from google import genai
+        from google.genai import types
+
+        backoff_s = 0.5
+        while not self._closed:
+            try:
+                client = genai.Client(
+                    api_key=settings.gemini_api_key,
+                    http_options=types.HttpOptions(api_version="v1alpha"),
+                )
+                config = types.LiveConnectConfig(
+                    response_modalities=[types.Modality.TEXT],
+                    input_audio_transcription=types.AudioTranscriptionConfig(),
+                )
+                async with client.aio.live.connect(
+                    model=self.MODEL_NAME, config=config
+                ) as session:
+                    self._active = True
+                    backoff_s = 0.5
+                    logger.info("[STT LIVE] Connected streaming session (%s)", self.MODEL_NAME)
+
+                    async def _sender() -> None:
+                        while not self._closed:
+                            item = await self._audio_queue.get()
+                            if item is None:
+                                await session.send_realtime_input(audio_stream_end=True)
+                            else:
+                                await session.send_realtime_input(
+                                    audio=types.Blob(
+                                        data=item, mime_type="audio/pcm;rate=16000"
+                                    )
+                                )
+
+                    async def _receiver() -> None:
+                        while not self._closed:
+                            received_any = False
+                            async for response in session.receive():
+                                received_any = True
+                                if self._closed:
+                                    break
+                                server_content = getattr(response, "server_content", None)
+                                if not server_content:
+                                    continue
+
+                                gen = self._turn_generation
+
+                                interim = getattr(
+                                    server_content, "interim_input_transcription", None
+                                )
+                                if interim and getattr(interim, "text", None):
+                                    self._current_interim = str(interim.text)
+                                    combined = self.current_text
+                                    if combined and combined != self._last_emitted_text:
+                                        self._last_emitted_text = combined
+                                        await self._on_transcript(combined, False, gen)
+
+                                final_in = getattr(
+                                    server_content, "input_transcription", None
+                                )
+                                if final_in and getattr(final_in, "text", None):
+                                    seg = str(final_in.text).strip()
+                                    if seg:
+                                        self._committed_segments.append(seg)
+                                    self._current_interim = ""
+                                    self._segment_done_event.set()
+                                    combined = self.current_text
+                                    if combined and combined != self._last_emitted_text:
+                                        self._last_emitted_text = combined
+                                        await self._on_transcript(combined, True, gen)
+
+                                if getattr(server_content, "generation_complete", False):
+                                    self._segment_done_event.set()
+
+                            if not received_any:
+                                break
+
+                    sender_task = asyncio.create_task(_sender())
+                    receiver_task = asyncio.create_task(_receiver())
+                    try:
+                        done, pending = await asyncio.wait(
+                            [sender_task, receiver_task],
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        for task in pending:
+                            task.cancel()
+                        if pending:
+                            await asyncio.gather(*pending, return_exceptions=True)
+                        for task in done:
+                            exc = task.exception()
+                            if exc and not isinstance(exc, asyncio.CancelledError):
+                                raise exc
+                    finally:
+                        for task in (sender_task, receiver_task):
+                            if not task.done():
+                                task.cancel()
+                        await asyncio.gather(sender_task, receiver_task, return_exceptions=True)
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.warning("[STT LIVE] Streaming transcription notice: %s", exc)
+            finally:
+                self._active = False
+
+            if not self._closed:
+                await asyncio.sleep(backoff_s)
+                backoff_s = min(5.0, backoff_s * 2)
 
 
 class TTSService:

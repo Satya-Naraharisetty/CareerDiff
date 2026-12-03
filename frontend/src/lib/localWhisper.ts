@@ -5,13 +5,15 @@
  */
 
 const SAMPLE_RATE = 16000;
-const MIN_SAMPLES_FOR_INFERENCE = SAMPLE_RATE * 0.5; // 0.5s minimum audio
-const INFERENCE_INTERVAL_MS = 1000;
+const MIN_SAMPLES_FOR_INFERENCE = SAMPLE_RATE * 0.4; // 0.4s minimum speech audio
+const INFERENCE_INTERVAL_MS = 650;
+const SPEECH_RMS_GATE = 0.008;
 
 export class LocalWhisperRecognizer {
   private worker: Worker | null = null;
   private isListening = false;
   private isInferring = false;
+  private hasDetectedSpeech = false;
   private lastInferenceAt = 0;
   private chunks: Float32Array[] = [];
   private totalSamples = 0;
@@ -19,6 +21,10 @@ export class LocalWhisperRecognizer {
   private requestId = 0;
   private onPartialCallback: ((text: string) => void) | null = null;
   private onStatusCallback: ((status: string) => void) | null = null;
+
+  isActive(): boolean {
+    return this.isListening;
+  }
 
   private ensureWorker(): Worker {
     if (!this.worker) {
@@ -61,6 +67,7 @@ export class LocalWhisperRecognizer {
     this.totalSamples = 0;
     this.latestTranscript = '';
     this.isInferring = false;
+    this.hasDetectedSpeech = false;
     this.lastInferenceAt = 0;
     this.isListening = true;
     this.ensureWorker().postMessage({ type: 'load' });
@@ -71,8 +78,19 @@ export class LocalWhisperRecognizer {
 
     const int16 = new Int16Array(pcmBuffer);
     const float32 = new Float32Array(int16.length);
+    let sumSq = 0;
     for (let i = 0; i < int16.length; i++) {
-      float32[i] = int16[i] / 32768.0;
+      const sample = int16[i] / 32768.0;
+      float32[i] = sample;
+      sumSq += sample * sample;
+    }
+
+    if (!this.hasDetectedSpeech) {
+      const rms = Math.sqrt(sumSq / Math.max(1, int16.length));
+      if (rms < SPEECH_RMS_GATE) {
+        return;
+      }
+      this.hasDetectedSpeech = true;
     }
 
     this.chunks.push(float32);

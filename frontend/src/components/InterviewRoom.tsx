@@ -590,6 +590,7 @@ export const InterviewRoom: React.FC<InterviewRoomProps> = ({ onConclude }) => {
     isInterviewerSpeaking,
     interviewerSpeechProgress,
     remainingSeconds,
+    isMicMuted,
     isVoiceMuted,
     preferredLanguage,
     wsStatus,
@@ -662,10 +663,48 @@ export const InterviewRoom: React.FC<InterviewRoomProps> = ({ onConclude }) => {
 
   const [typingTurnIndex, setTypingTurnIndex] = useState<number | null>(null);
   const [typedText, setTypedText] = useState<string>('');
+  const [smoothPartialTranscript, setSmoothPartialTranscript] = useState<string>('');
   const [spokenTurns, setSpokenTurns] = useState<Set<number>>(() => new Set());
   const markTurnSpoken = useCallback((idx: number) => {
     setSpokenTurns((prev) => (prev.has(idx) ? prev : new Set(prev).add(idx)));
   }, []);
+
+  // Smoothly reveal incoming candidate transcript characters in real time (matching interviewer cadence)
+  useEffect(() => {
+    const target = partialTranscript || '';
+    if (!target) {
+      queueMicrotask(() => setSmoothPartialTranscript(''));
+      return;
+    }
+
+    let rafOrTimer: number | null = null;
+    const step = () => {
+      setSmoothPartialTranscript((prev) => {
+        if (prev === target) return prev;
+        if (!target.startsWith(prev) && prev.length >= target.length) {
+          return target;
+        }
+        // Find longest common prefix so corrected interim words snap cleanly
+        let prefixLen = 0;
+        const minLen = Math.min(prev.length, target.length);
+        while (prefixLen < minLen && prev[prefixLen] === target[prefixLen]) {
+          prefixLen += 1;
+        }
+        const backlog = target.length - prefixLen;
+        const advance = backlog > 24 ? Math.ceil(backlog / 4) : backlog > 8 ? 3 : 2;
+        const nextLen = Math.min(target.length, prefixLen + advance);
+        return target.slice(0, nextLen);
+      });
+    };
+
+    step();
+    rafOrTimer = window.setInterval(step, 20);
+    return () => {
+      if (rafOrTimer !== null) {
+        clearInterval(rafOrTimer);
+      }
+    };
+  }, [partialTranscript]);
 
   const lastSpokenTurnRef = useRef<number | null>(null);
   const lastAutoArchetypeTurnRef = useRef<number | null>(null);
@@ -1531,18 +1570,22 @@ print("Triage Recommendation: Increase read-replica offloading & apply circuit b
                     <div className="flex items-center justify-between gap-3 mb-1.5 font-mono text-[11px]">
                       <span className="text-emerald-400 font-mono text-[10px] animate-pulse flex items-center gap-1.5">
                         <span className="h-2 w-2 rounded-full bg-emerald-400 animate-ping" />
-                        LIVE TRANSCRIBING
+                        {isMicMuted ? 'MIC MUTED' : 'LIVE TRANSCRIBING'}
                       </span>
                       <span className="font-bold uppercase tracking-wider text-emerald-400 flex items-center gap-1.5">
-                        You (Speaking...)
+                        {isMicMuted ? 'You (Muted)' : 'You (Speaking...)'}
                       </span>
                     </div>
                     <p className="text-xs sm:text-sm font-sans leading-relaxed text-zinc-100 whitespace-pre-wrap">
-                      {partialTranscript && partialTranscript.trim() ? (
+                      {(smoothPartialTranscript || partialTranscript) && (smoothPartialTranscript || partialTranscript).trim() ? (
                         <>
-                          {partialTranscript}
+                          {smoothPartialTranscript || partialTranscript}
                           <span className="inline-block w-1.5 h-3.5 ml-1 bg-emerald-400 animate-pulse align-baseline rounded-[1px]" />
                         </>
+                      ) : isMicMuted ? (
+                        <span className="text-zinc-400 italic font-mono text-xs">
+                          Microphone is muted. Unmute to speak.
+                        </span>
                       ) : audioLevel > 0.006 ? (
                         <span className="text-emerald-400 font-mono text-xs flex items-center gap-2">
                           <span className="inline-block h-2 w-2 rounded-full bg-emerald-400 animate-ping" />
